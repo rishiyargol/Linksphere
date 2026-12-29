@@ -1,7 +1,7 @@
 {
   "projectId": "fluent-daylight-2m2sj",
   "appId": "1:168433927013:web:d94d5e70e657a1c765d78c",
-  "apiKey": "AIzaSyAD-BI1BkycRmaA3JI-4d55BnvhDk8pemI",
+  "apiKey": "REPLACE_WITH_FIREBASE_WEB_API_KEY",
   "authDomain": "fluent-daylight-2m2sj.firebaseapp.com",
   "firestoreDatabaseId": "ai-studio-e21a5535-4922-47b3-a6db-d95513ef0edd",
   "storageBucket": "fluent-daylight-2m2sj.firebasestorage.app",
