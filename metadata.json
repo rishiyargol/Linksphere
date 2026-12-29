@@ -1,0 +1,6 @@
+{
+  "name": "LinkSphere",
+  "description": "Collect, group, preview, and explore web links in a futuristic glass interface with cloud sync and built-in Gemini intelligence.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

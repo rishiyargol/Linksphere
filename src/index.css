@@ -1,0 +1,137 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Outfit", system-ui, sans-serif;
+  --font-sans: "DM Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+:root {
+  --ls-canvas: #f4f7fb;
+  --ls-surface: rgba(255, 255, 255, 0.82);
+  --ls-surface-solid: #ffffff;
+  --ls-surface-muted: rgba(226, 232, 240, 0.65);
+  --ls-border: rgba(15, 23, 42, 0.1);
+  --ls-border-strong: rgba(15, 23, 42, 0.18);
+  --ls-text: #0f172a;
+  --ls-text-muted: #475569;
+  --ls-accent: #0284c7;
+  --ls-accent-glow: rgba(2, 132, 199, 0.22);
+  --ls-accent-soft: rgba(2, 132, 199, 0.1);
+}
+
+.dark {
+  --ls-canvas: #070b14;
+  --ls-surface: rgba(15, 23, 42, 0.72);
+  --ls-surface-solid: #0f172a;
+  --ls-surface-muted: rgba(30, 41, 59, 0.62);
+  --ls-border: rgba(148, 163, 184, 0.16);
+  --ls-border-strong: rgba(56, 189, 248, 0.36);
+  --ls-text: #f1f5f9;
+  --ls-text-muted: #94a3b8;
+  --ls-accent: #38bdf8;
+  --ls-accent-glow: rgba(56, 189, 248, 0.28);
+  --ls-accent-soft: rgba(56, 189, 248, 0.12);
+}
+
+html {
+  font-family: var(--font-sans);
+  background-color: var(--ls-canvas);
+  color: var(--ls-text);
+  scroll-behavior: smooth;
+}
+
+body {
+  min-height: 100vh;
+  background-color: var(--ls-canvas);
+  background-image:
+    radial-gradient(ellipse 65% 45% at 15% -5%, rgba(56, 189, 248, 0.14), transparent 65%),
+    radial-gradient(ellipse 50% 40% at 88% 8%, rgba(14, 165, 233, 0.08), transparent 60%);
+  background-attachment: fixed;
+}
+
+.dark body {
+  background-image:
+    radial-gradient(ellipse 65% 45% at 15% -5%, rgba(56, 189, 248, 0.16), transparent 65%),
+    radial-gradient(ellipse 55% 45% at 85% 6%, rgba(37, 99, 235, 0.14), transparent 62%);
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.glass-panel {
+  background: var(--ls-surface);
+  backdrop-filter: blur(22px) saturate(145%);
+  -webkit-backdrop-filter: blur(22px) saturate(145%);
+  border: 1px solid var(--ls-border);
+}
+
+.glass-floating {
+  background: var(--ls-surface);
+  backdrop-filter: blur(26px) saturate(160%);
+  -webkit-backdrop-filter: blur(26px) saturate(160%);
+  border: 1px solid var(--ls-border);
+  box-shadow: 0 20px 50px -20px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.03) inset;
+}
+
+:root:not(.dark) .glass-floating {
+  box-shadow: 0 16px 40px -18px rgba(15, 23, 42, 0.2), 0 1px 0 rgba(255, 255, 255, 0.8) inset;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.ambient-mesh {
+  background-image:
+    radial-gradient(circle at 20% 20%, rgba(255, 255, 255, 0.2), transparent 55%),
+    radial-gradient(circle at 80% 80%, rgba(0, 0, 0, 0.28), transparent 60%);
+}
+
+.pb-safe {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@keyframes ls-sheet-up {
+  from {
+    opacity: 0;
+    transform: translateY(28px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes ls-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.animate-sheet-up {
+  animation: ls-sheet-up 220ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-fade-in {
+  animation: ls-fade-in 180ms ease-out forwards;
+}

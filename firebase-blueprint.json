@@ -1,0 +1,267 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user profile and synced LinkSphere preferences.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "theme": {
+          "type": "string",
+          "enum": ["dark", "light"]
+        },
+        "lastOpenedLinkId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "samplesImported": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "theme", "samplesImported", "createdAt", "updatedAt"]
+    },
+    "LinkItem": {
+      "title": "LinkItem",
+      "description": "A saved or recent website link inside a user's LinkSphere library.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "url": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 1200,
+          "pattern": "^https?://"
+        },
+        "domain": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 800
+        },
+        "coverColor": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "coverImageKey": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "topicTags": {
+          "type": "array",
+          "description": "Up to 8 short topic labels."
+        },
+        "collectionIds": {
+          "type": "array",
+          "description": "Up to 12 parent collection IDs."
+        },
+        "sourcePageUrl": {
+          "type": "string",
+          "maxLength": 1200
+        },
+        "aiSummary": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "isSaved": {
+          "type": "boolean"
+        },
+        "lastOpenedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "url", "domain", "title", "description", "coverColor", "topicTags", "collectionIds", "isSaved", "createdAt", "updatedAt"]
+    },
+    "CollectionItem": {
+      "title": "CollectionItem",
+      "description": "A user-managed or imported collection of links.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "accentColor": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "coverImageKey": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "isSuggested": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "name", "description", "accentColor", "isSuggested", "createdAt", "updatedAt"]
+    },
+    "ChatThread": {
+      "title": "ChatThread",
+      "description": "A multi-turn Gemini research conversation belonging to a user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "persona": {
+          "type": "string",
+          "enum": ["curator", "analyst", "summarizer"]
+        },
+        "modelMode": {
+          "type": "string",
+          "enum": ["fast", "search", "thinking"]
+        },
+        "linkedUrl": {
+          "type": "string",
+          "maxLength": 1200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "persona", "modelMode", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "A single message turn inside a user's ChatThread.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "assistant"]
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 12000
+        },
+        "thoughtSummary": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "modelUsed": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "citations": {
+          "type": "array",
+          "description": "Up to 12 grounded citation objects."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "role", "text", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile and LinkSphere preferences (PII isolated to owner)."
+    },
+    "/users/{userId}/links/{linkId}": {
+      "schema": { "$ref": "#/entities/LinkItem" },
+      "description": "User's private saved and recent links."
+    },
+    "/users/{userId}/collections/{collectionId}": {
+      "schema": { "$ref": "#/entities/CollectionItem" },
+      "description": "User's private link collections."
+    },
+    "/users/{userId}/chatThreads/{threadId}": {
+      "schema": { "$ref": "#/entities/ChatThread" },
+      "description": "User's private AI research chat threads."
+    },
+    "/users/{userId}/chatThreads/{threadId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Messages inside a user's AI research chat thread."
+    }
+  }
+}

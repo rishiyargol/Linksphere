@@ -1,0 +1,258 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Shared Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidUrl(val) {
+      return val is string && val.size() >= 8 && val.size() <= 1200 && val.matches('^https?://.*');
+    }
+
+    function isValidOptionalUrl(val) {
+      return val is string && val.size() <= 1200 && (val.size() == 0 || val.matches('^https?://.*'));
+    }
+
+    function isValidHexColor(val) {
+      return val is string && val.size() == 7 && val.matches('^#[0-9a-fA-F]{6}$');
+    }
+
+    // --- Validation Blueprints (Anti-Update-Gap) ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'theme', 'samplesImported', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'email', 'photoURL',
+          'theme', 'lastOpenedLinkId', 'samplesImported',
+          'createdAt', 'updatedAt'
+        ])
+        && data.uid is string && data.uid == userId && data.uid == request.auth.uid
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120))
+        && (!('email' in data) || (data.email is string && data.email.size() <= 200))
+        && (!('photoURL' in data) || isValidOptionalUrl(data.photoURL))
+        && data.theme in ['dark', 'light']
+        && (!('lastOpenedLinkId' in data) || (data.lastOpenedLinkId is string && data.lastOpenedLinkId.size() <= 128))
+        && data.samplesImported is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLinkItem(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'url', 'domain', 'title', 'description',
+          'coverColor', 'topicTags', 'collectionIds', 'isSaved',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'url', 'domain', 'title', 'description',
+          'coverColor', 'coverImageKey', 'topicTags', 'collectionIds',
+          'sourcePageUrl', 'aiSummary', 'isSaved', 'lastOpenedAt',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
+        && isValidUrl(data.url)
+        && data.domain is string && data.domain.size() >= 1 && data.domain.size() <= 200
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 240
+        && data.description is string && data.description.size() <= 800
+        && isValidHexColor(data.coverColor)
+        && (!('coverImageKey' in data) || (data.coverImageKey is string && data.coverImageKey.size() <= 200))
+        && data.topicTags is list && data.topicTags.size() <= 8
+        && (data.topicTags.size() == 0 || (data.topicTags[0] is string && data.topicTags[0].size() <= 40))
+        && data.collectionIds is list && data.collectionIds.size() <= 12
+        && (data.collectionIds.size() == 0 || (data.collectionIds[0] is string && data.collectionIds[0].size() <= 128))
+        && (!('sourcePageUrl' in data) || isValidOptionalUrl(data.sourcePageUrl))
+        && (!('aiSummary' in data) || (data.aiSummary is string && data.aiSummary.size() <= 2000))
+        && data.isSaved is bool
+        && (!('lastOpenedAt' in data) || data.lastOpenedAt is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCollectionItem(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'description', 'accentColor',
+          'isSuggested', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'description', 'accentColor',
+          'coverImageKey', 'isSuggested', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.description is string && data.description.size() <= 500
+        && isValidHexColor(data.accentColor)
+        && (!('coverImageKey' in data) || (data.coverImageKey is string && data.coverImageKey.size() <= 200))
+        && data.isSuggested is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChatThread(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'persona', 'modelMode',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'persona', 'modelMode',
+          'linkedUrl', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.persona in ['curator', 'analyst', 'summarizer']
+        && data.modelMode in ['fast', 'search', 'thinking']
+        && (!('linkedUrl' in data) || isValidOptionalUrl(data.linkedUrl))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChatMessage(data, userId) {
+      return data.keys().hasAll(['ownerId', 'role', 'text', 'createdAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'role', 'text', 'thoughtSummary',
+          'modelUsed', 'citations', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
+        && data.role in ['user', 'assistant']
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 12000
+        && (!('thoughtSummary' in data) || (data.thoughtSummary is string && data.thoughtSummary.size() <= 4000))
+        && (!('modelUsed' in data) || (data.modelUsed is string && data.modelUsed.size() <= 80))
+        && (!('citations' in data) || (data.citations is list && data.citations.size() <= 12))
+        && data.createdAt is timestamp;
+    }
+
+    // --- User Profile (PII strictly owner-only) ---
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['theme', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['lastOpenedLinkId', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['samplesImported', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'theme', 'lastOpenedLinkId', 'samplesImported', 'updatedAt'])
+        );
+      allow delete: if isValidId(userId) && isVerifiedOwner(userId);
+
+      // --- Links Subcollection ---
+      match /links/{linkId} {
+        allow get: if isValidId(userId) && isValidId(linkId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(linkId)
+          && isVerifiedOwner(userId)
+          && isValidLinkItem(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(linkId)
+          && isVerifiedOwner(userId)
+          && isValidLinkItem(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['isSaved', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['lastOpenedAt', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['collectionIds', 'isSaved', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['aiSummary', 'topicTags', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['coverImageKey', 'coverColor', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'topicTags', 'collectionIds', 'coverColor', 'coverImageKey', 'isSaved', 'updatedAt'])
+          );
+        allow delete: if isValidId(userId) && isValidId(linkId) && isVerifiedOwner(userId);
+      }
+
+      // --- Collections Subcollection ---
+      match /collections/{collectionId} {
+        allow get: if isValidId(userId) && isValidId(collectionId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(collectionId)
+          && isVerifiedOwner(userId)
+          && isValidCollectionItem(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(collectionId)
+          && isVerifiedOwner(userId)
+          && isValidCollectionItem(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'description', 'accentColor', 'coverImageKey', 'isSuggested', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(collectionId) && isVerifiedOwner(userId);
+      }
+
+      // --- Chat Threads Subcollection ---
+      match /chatThreads/{threadId} {
+        allow get: if isValidId(userId) && isValidId(threadId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(threadId)
+          && isVerifiedOwner(userId)
+          && isValidChatThread(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(threadId)
+          && isVerifiedOwner(userId)
+          && isValidChatThread(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'persona', 'modelMode', 'linkedUrl', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(threadId) && isVerifiedOwner(userId);
+
+        // --- Chat Messages Subcollection ---
+        match /messages/{messageId} {
+          allow get: if isValidId(userId) && isValidId(threadId) && isValidId(messageId) && isOwner(userId);
+          allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+          allow create: if isValidId(userId) && isValidId(threadId) && isValidId(messageId)
+            && isVerifiedOwner(userId)
+            && isValidChatMessage(incoming(), userId)
+            && incoming().createdAt == request.time
+            && exists(/databases/$(database)/documents/users/$(userId)/chatThreads/$(threadId));
+          allow update: if false;
+          allow delete: if isValidId(userId) && isValidId(threadId) && isValidId(messageId) && isVerifiedOwner(userId);
+        }
+      }
+    }
+  }
+}
