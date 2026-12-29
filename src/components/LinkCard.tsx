@@ -36,6 +36,7 @@ export function LinkCard({
             color={link.coverColor}
             imageKey={link.coverImageKey}
             customDataUrl={customCoverUrl}
+            url={link.url}
             title={link.title}
             domain={link.domain}
             className="w-full h-full"
@@ -52,13 +53,20 @@ export function LinkCard({
           <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed line-clamp-2 min-h-[42px]">
             {link.description || `Saved resource from ${link.domain}.`}
           </p>
-          <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 truncate">
-            {link.topicTags.slice(0, 3).map((tag, idx) => (
-              <span key={`${tag}-${idx}`} className="flex items-center gap-1.5">
-                {idx > 0 && <span aria-hidden="true">·</span>}
-                <span>{tag}</span>
+          <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+            <div className="flex items-center gap-1.5 truncate">
+              {link.topicTags.slice(0, 3).map((tag, idx) => (
+                <span key={`${tag}-${idx}`} className="flex items-center gap-1.5">
+                  {idx > 0 && <span aria-hidden="true">·</span>}
+                  <span>{tag}</span>
+                </span>
+              ))}
+            </div>
+            {link.isCatalogLink && (
+              <span className="inline-flex items-center gap-1 font-mono tabular-nums text-amber-500 shrink-0">
+                ★ {link.ratingCount ? ((link.ratingSum || 0) / link.ratingCount).toFixed(1) : 'New'}
               </span>
-            ))}
+            )}
           </div>
         </div>
       </button>

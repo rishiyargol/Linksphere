@@ -74,6 +74,9 @@ async function assertPublicHttpUrl(rawUrl: string): Promise<URL> {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('Only http and https addresses are supported.');
   }
+  if (parsed.username || parsed.password) {
+    throw new Error('URLs containing embedded credentials are not supported.');
+  }
   const hostname = parsed.hostname.toLowerCase();
   if (!hostname || hostname === 'localhost' || hostname.endsWith('.local') || hostname.endsWith('.internal')) {
     throw new Error('Local or private network addresses cannot be scanned.');
@@ -238,6 +241,23 @@ function extractPageMetadataAndLinks(html: string, baseUrl: string) {
   };
 }
 
+function isSafeHttpUrlServer(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function redactSecrets(text: string): string {
+  return text
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED_KEY]')
+    .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED]')
+    .replace(/(bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED]')
+    .replace(/sk-[0-9A-Za-z_-]{10,}/g, '[REDACTED_KEY]');
+}
+
 function extractCitations(interaction: any): Array<{ url: string; title?: string }> {
   const seen = new Set<string>();
   const citations: Array<{ url: string; title?: string }> = [];
@@ -246,7 +266,7 @@ function extractCitations(interaction: any): Array<{ url: string; title?: string
       for (const block of step.content ?? []) {
         if (block.type === 'text') {
           for (const ann of block.annotations ?? []) {
-            if (ann.type === 'url_citation' && typeof ann.url === 'string' && /^https?:\/\//i.test(ann.url)) {
+            if (ann.type === 'url_citation' && typeof ann.url === 'string' && isSafeHttpUrlServer(ann.url)) {
               if (!seen.has(ann.url)) {
                 seen.add(ann.url);
                 citations.push({
@@ -294,26 +314,113 @@ function getPersonaInstruction(persona: string, contextLink?: { title?: string; 
 }
 
 function handleGeminiError(res: express.Response, err: unknown) {
-  const message = err instanceof Error ? err.message : 'Unexpected Gemini API error.';
-  console.error('Gemini API error:', message);
-  if (message.includes('PERMISSION_DENIED') || message.includes('API_KEY_INVALID') || message.includes('API key')) {
+  const rawMessage = err instanceof Error ? err.message : 'Unexpected error.';
+  console.error('Gemini API error:', redactSecrets(rawMessage).slice(0, 500));
+  if (rawMessage.includes('PERMISSION_DENIED') || rawMessage.includes('API_KEY_INVALID') || rawMessage.includes('API key')) {
     return res.status(401).json({
-      error: 'Please check your GEMINI_API_KEY in Settings > Secrets.',
+      error: 'AI service authentication failed. Please check the server GEMINI_API_KEY configuration in Settings > Secrets.',
     });
   }
-  if (message.includes('RESOURCE_EXHAUSTED') || message.includes('429')) {
+  if (rawMessage.includes('RESOURCE_EXHAUSTED') || rawMessage.includes('429')) {
     return res.status(429).json({
       error: 'Rate limit reached on the free Gemini tier. Please wait a moment and try again.',
     });
   }
-  return res.status(502).json({ error: message });
+  return res.status(502).json({
+    error: 'The AI service is temporarily unavailable. Please try again in a moment.',
+  });
+}
+
+// --- In-Memory Sliding-Window Rate Limiter ---
+interface RateBucket {
+  count: number;
+  resetAt: number;
+}
+function createRateLimiter(options: { max: number; windowMs: number; name: string }) {
+  const buckets = new Map<string, RateBucket>();
+  const cleanupTimer = setInterval(() => {
+    const now = Date.now();
+    for (const [key, bucket] of buckets.entries()) {
+      if (bucket.resetAt <= now) buckets.delete(key);
+    }
+  }, options.windowMs);
+  cleanupTimer.unref?.();
+
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const key = `${options.name}:${ip}`;
+    const now = Date.now();
+    let bucket = buckets.get(key);
+    if (!bucket || bucket.resetAt <= now) {
+      if (buckets.size > 5000) {
+        const firstKey = buckets.keys().next().value;
+        if (firstKey) buckets.delete(firstKey);
+      }
+      bucket = { count: 1, resetAt: now + options.windowMs };
+      buckets.set(key, bucket);
+      return next();
+    }
+    if (bucket.count >= options.max) {
+      const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      return res.status(429).json({
+        error: 'Too many requests. Please wait a moment and try again.',
+      });
+    }
+    bucket.count += 1;
+    return next();
+  };
+}
+
+function verifySameOrigin(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const origin = req.headers.origin;
+  if (!origin) return next();
+  try {
+    const originUrl = new URL(origin);
+    const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+    const requestHost = (forwardedHost || req.headers.host || '').trim().toLowerCase();
+    const allowedHosts = new Set<string>();
+    if (requestHost) allowedHosts.add(requestHost);
+    if (process.env.APP_URL) {
+      try {
+        allowedHosts.add(new URL(process.env.APP_URL).host.toLowerCase());
+      } catch {
+        // ignore invalid APP_URL
+      }
+    }
+    if (allowedHosts.size > 0 && !allowedHosts.has(originUrl.host.toLowerCase())) {
+      return res.status(403).json({ error: 'Cross-origin request rejected.' });
+    }
+    return next();
+  } catch {
+    return res.status(403).json({ error: 'Invalid request origin.' });
+  }
 }
 
 const app = express();
-app.use(express.json({ limit: '1mb' }));
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+
+// Baseline HTTP security headers (iframe-safe: no X-Frame-Options: DENY)
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  next();
+});
+
+app.use(express.json({ limit: '256kb' }));
+
+const geminiRateLimit = createRateLimiter({ name: 'gemini', max: 20, windowMs: 60_000 });
+const collectRateLimit = createRateLimiter({ name: 'collect', max: 15, windowMs: 60_000 });
+const directoryRateLimit = createRateLimiter({ name: 'directory', max: 120, windowMs: 60_000 });
+const screenshotRateLimit = createRateLimiter({ name: 'screenshot', max: 60, windowMs: 60_000 });
+
+app.use('/api/gemini', verifySameOrigin, geminiRateLimit);
+app.use('/api/directory', directoryRateLimit);
 
 // --- API: Collect & Group Links ---
-app.post('/api/collect', async (req, res) => {
+app.post('/api/collect', verifySameOrigin, collectRateLimit, async (req, res) => {
   try {
     const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
     if (!rawUrl || rawUrl.length > 1000) {
@@ -507,12 +614,236 @@ app.post('/api/gemini/discover', async (req, res) => {
 
 // --- Read-Only 1,000,000 Site Directory Index ---
 const TOP_1M_CSV_PATH = path.resolve(__dirname, 'public/assets/aistudio/top-1m_f77ad8b1.csv');
+const DOMAIN_SHELF_SPECS = [
+  { tld: 'com', title: 'Commercial & Global Web', description: 'Top .com websites sorted A–Z from the 1M index.', accentColor: '#0284C7' },
+  { tld: 'org', title: 'Organizations & Knowledge', description: 'Encyclopedias, nonprofits, and open projects on .org.', accentColor: '#4F46E5' },
+  { tld: 'net', title: 'Networks & Infrastructure', description: 'Core internet services and platforms on .net.', accentColor: '#0891B2' },
+  { tld: 'io', title: 'Developer & Product Tools', description: 'Modern software platforms and web apps on .io.', accentColor: '#7C3AED' },
+  { tld: 'dev', title: 'Engineering & Docs', description: 'Developer documentation, frameworks, and tools on .dev.', accentColor: '#0EA5E9' },
+  { tld: 'ai', title: 'AI & Intelligence', description: 'Leading research labs and AI products on .ai.', accentColor: '#2563EB' },
+  { tld: 'edu', title: 'Universities & Research', description: 'Academic institutions and open learning hubs on .edu.', accentColor: '#0D9488' },
+  { tld: 'gov', title: 'Public & Science Agencies', description: 'Public data portals and official agencies on .gov.', accentColor: '#0369A1' },
+] as const;
+
+// "What does the user do here?" — intent/activity shelves across all 1M domains
+const ACTIVITY_SHELF_SPECS = [
+  {
+    id: 'watch',
+    title: 'Watch & Listen',
+    description: 'Stream videos, movies, live broadcasts, music, and podcasts.',
+    accentColor: '#7C3AED',
+  },
+  {
+    id: 'connect',
+    title: 'Chat, Share & Connect',
+    description: 'Message people, join communities, follow creators, and discuss topics.',
+    accentColor: '#0284C7',
+  },
+  {
+    id: 'learn',
+    title: 'Read, Learn & Research',
+    description: 'Read news, look up knowledge, study courses, and explore research.',
+    accentColor: '#0D9488',
+  },
+  {
+    id: 'create',
+    title: 'Use AI & Create',
+    description: 'Write, design, brainstorm, and work with AI assistants and creative tools.',
+    accentColor: '#2563EB',
+  },
+  {
+    id: 'build',
+    title: 'Code, Build & Host',
+    description: 'Write code, ship apps, read developer docs, and manage cloud projects.',
+    accentColor: '#0EA5E9',
+  },
+  {
+    id: 'shop',
+    title: 'Shop, Pay & Book',
+    description: 'Buy products, manage stores, handle payments, and book travel.',
+    accentColor: '#0891B2',
+  },
+  {
+    id: 'play',
+    title: 'Play Games & Unwind',
+    description: 'Play games, follow sports, check entertainment, and relax.',
+    accentColor: '#4F46E5',
+  },
+  {
+    id: 'find',
+    title: 'Search & Browse Daily',
+    description: 'Search the web, open everyday portals, check weather, and navigate quickly.',
+    accentColor: '#0369A1',
+  },
+] as const;
+
+const ACTIVITY_CODE_INFRA = 255;
+const ACTIVITY_ID_TO_CODE = new Map<string, number>();
+ACTIVITY_SHELF_SPECS.forEach((spec, idx) => ACTIVITY_ID_TO_CODE.set(spec.id, idx));
+
+const CURATED_ACTIVITY_DOMAINS: Array<[string, string[]]> = [
+  ['watch', [
+    'youtube.com', 'youtu.be', 'netflix.com', 'spotify.com', 'twitch.tv', 'vimeo.com',
+    'soundcloud.com', 'tiktok.com', 'amazonvideo.com', 'max.com', 'imdb.com', 'roku.com',
+    'disneyplus.com', 'hulu.com', 'crunchyroll.com', 'plex.tv', 'dailymotion.com',
+    'deezer.com', 'bandcamp.com', 'pandora.com', 'ted.com', 'primevideo.com',
+    'peacocktv.com', 'paramountplus.com', 'apple.tv', 'music.apple.com', 'tidal.com',
+    'last.fm', 'bilibili.com', 'nicovideo.jp', 'rumble.com', 'letterboxd.com',
+  ]],
+  ['connect', [
+    'facebook.com', 'instagram.com', 'linkedin.com', 'x.com', 'twitter.com', 'reddit.com',
+    'whatsapp.com', 'whatsapp.net', 'wa.me', 'discord.com', 'discord.gg', 'pinterest.com',
+    'snapchat.com', 'telegram.org', 't.me', 'tumblr.com', 'vk.com', 'vk.ru', 'flickr.com',
+    'quora.com', 'threads.net', 'mastodon.social', 'bsky.app', 'slack.com', 'zoom.us',
+    'webex.com', 'skype.com', 'signal.org', 'wechat.com', 'line.me', 'messenger.com',
+    'meetup.com', 'hackernews.com', 'news.ycombinator.com', 'weibo.com',
+  ]],
+  ['learn', [
+    'wikipedia.org', 'wikimedia.org', 'archive.org', 'nih.gov', 'mit.edu', 'nature.com',
+    'sciencedirect.com', 'researchgate.net', 'nytimes.com', 'bbc.com', 'bbc.co.uk',
+    'theguardian.com', 'cnn.com', 'reuters.com', 'forbes.com', 'medium.com', 'who.int',
+    'nist.gov', 'europa.eu', 'creativecommons.org', 'doi.org', 'www.gov.uk', 'gov.uk',
+    'stanford.edu', 'harvard.edu', 'berkeley.edu', 'cornell.edu', 'columbia.edu',
+    'ox.ac.uk', 'cam.ac.uk', 'arxiv.org', 'coursera.org', 'edx.org', 'udemy.com',
+    'khanacademy.org', 'britannica.com', 'substack.com', 'npr.org', 'apnews.com',
+    'bloomberg.com', 'wsj.com', 'washingtonpost.com', 'economist.com', 'nasa.gov',
+    'cdc.gov', 'epa.gov', 'fda.gov', 'goodreads.com', 'springer.com', 'ieee.org',
+  ]],
+  ['create', [
+    'chatgpt.com', 'openai.com', 'claude.ai', 'anthropic.com', 'canva.com', 'adobe.com',
+    'figma.com', 'notion.so', 'miro.com', 'character.ai', 'perplexity.ai', 'midjourney.com',
+    'huggingface.co', 'replicate.com', 'runwayml.com', 'grammarly.com', 'dropbox.com',
+    'office.com', 'office.net', 'office365.com', 'sharepoint.com', 'outlook.com',
+    'icloud.com', 'wps.com', 'salesforce.com', 'intuit.com', 'zendesk.com', 'forms.gle',
+    'trello.com', 'asana.com', 'monday.com', 'airtable.com', 'linear.app', 'box.com',
+    'wetransfer.com', 'calendly.com', 'behance.net', 'dribbble.com', 'unsplash.com',
+    'pexels.com', 'shutterstock.com', 'freepik.com',
+  ]],
+  ['build', [
+    'github.com', 'github.io', 'wordpress.org', 'wordpress.com', 'mozilla.org', 'apache.org',
+    'nginx.org', 'nginx.com', 'w3.org', 'ubuntu.com', 'sourceforge.net', 'sentry.io',
+    'datadoghq.com', 'wixsite.com', 'stackoverflow.com', 'stackexchange.com', 'npmjs.com',
+    'vercel.com', 'netlify.com', 'gitlab.com', 'bitbucket.org', 'docker.com', 'kubernetes.io',
+    'python.org', 'rust-lang.org', 'reactjs.org', 'react.dev', 'nodejs.org', 'aws.dev',
+    'amazon.dev', 'workers.dev', 'pages.dev', 'azure.com', 'oracle.com', 'ibm.com',
+    'cisco.com', 'cloudflare.com', 'digitalocean.com', 'heroku.com', 'supabase.com',
+    'firebase.google.com', 'codepen.io', 'replit.com', 'adobe.io', 'epicgames.dev',
+  ]],
+  ['shop', [
+    'amazon.com', 'ebay.com', 'shopify.com', 'myshopify.com', 'paypal.com', 'stripe.com',
+    'ozon.ru', 'mobile.de', 'walmart.com', 'target.com', 'etsy.com', 'aliexpress.com',
+    'alibaba.com', 'booking.com', 'airbnb.com', 'expedia.com', 'tripadvisor.com', 'uber.com',
+    'doordash.com', 'bestbuy.com', 'ikea.com', 'apple.com', 'samsung.com', 'xiaomi.com',
+    'hp.com', 'linktr.ee', 'nike.com', 'adidas.com', 'zara.com', 'hm.com', 'shein.com',
+    'mercari.com', 'rakuten.co.jp', 'flipkart.com', 'coinbase.com', 'binance.com',
+    'chase.com', 'bankofamerica.com', 'wellsfargo.com', 'wise.com', 'revolut.com',
+    'kayak.com', 'skyscanner.net', 'yelp.com', 'instacart.com', 'costco.com',
+  ]],
+  ['play', [
+    'roblox.com', 'epicgames.com', 'steampowered.com', 'unity3d.com', 'playstation.net',
+    'xbox.com', 'nintendo.com', 'ign.com', 'chess.com', 'ea.com', 'blizzard.com',
+    'riotgames.com', 'minecraft.net', 'fortnite.com', 'espn.com', 'nba.com', 'nfl.com',
+    'fifa.com', 'mlb.com', 'nhl.com', 'formula1.com', 'lichess.org', 'itch.io',
+    'gog.com', 'nexusmods.com', 'fandom.com', 'gamepedia.com', 'gamespot.com',
+    'polygon.com', 'kotaku.com', 'transfermarkt.com', 'flashscore.com', 'sofascore.com',
+  ]],
+  ['find', [
+    'google.com', 'bing.com', 'yahoo.com', 'baidu.com', 'yandex.ru', 'msn.com', 'live.com',
+    'mail.ru', 'qq.com', 'dzen.ru', 'opera.com', 'brave.com', 'duckduckgo.com', 'bit.ly',
+    'goo.gl', 'archive.is', 'archive.ph', 't-online.de', 'comcast.net', 'telekom.net',
+    'microsoft.com', 'android.com', 'windows.com', 'avast.com', 'kaspersky.com',
+    'godaddy.com', 'namecheap.com', 'gravatar.com', 'weather.com', 'accuweather.com',
+    'speedtest.net', 'wolframalpha.com', 'timeanddate.com', 'deepl.com', 'maps.google.com',
+    'yelp.com', 'craigslist.org', 'blogspot.com',
+  ]],
+];
+
+const CURATED_ACTIVITY_MAP = new Map<string, number>();
+for (const [id, domainList] of CURATED_ACTIVITY_DOMAINS) {
+  const code = ACTIVITY_ID_TO_CODE.get(id);
+  if (code === undefined) continue;
+  for (const domain of domainList) {
+    CURATED_ACTIVITY_MAP.set(domain, code);
+  }
+}
+
+const INFRA_RE = /(?:^|[.-])(cdn|dns|ns\d*|edge|static|assets|cache|gtm|analytics|telemetry|metrics|track|tracker|adservice|doubleclick|syndication|ads|adsystem|fbcdn|twimg|gstatic|googleusercontent|googleapis|googlevideo|googletagmanager|cloudfront|akamaized|akamai|akadns|fastly|edgesuite|edgekey|trafficmanager|azurefd|azureedge|msedge|ytimg|nflxso|nflximg|rbxcdn|ttvnw|tiktokcdn|tiktokv|aaplimg|gvt\d*|gtld-servers|root-servers|lencr|digicert|pki|hcaptcha|recaptcha|crashlytics|appsflyersdk|app-measurement|onelink|omtrdc|scorecardresearch|criteo|applovin|awswaf|ipify|msftconnecttest|dns-parking|registrar-servers|domaincontrol|windowsupdate|spov|b-cdn|cdn77|trbcdn|okcdn|crcdn|ksyuncdn|cdngslb|bytefcdn|alibabadns|alidns|shifen|gandi|dnsowl|dnsmadeeasy|jomodns|ttdns|sl-reverse|publicnode|myfritz|quickconnect|online-metrix|forter|amplitude|adtrafficquality|2mdn|ezviz7|hicloudcam|centinel-analytica|triplinkintl|gwfb|dotaplabs|supertms|virginm|lsrelayaccess|mybluehost|netcraze|pushy|astrumu|h264|pv-cdn|skyhigh|meraki|telecid|wsdvs|mtgglobals)(?:[.-]|$)/;
+
+const WATCH_RE = /(video|stream|movie|film|music|audio|radio|podcast|tube|flix|cinema|watch|sound|song|lyric|tvshow|anime|subtitle|plex|iptv|broadcast)/;
+const CONNECT_RE = /(social|chat|forum|community|message|messenger|dating|meet|friend|club|talk|group|inbox|webmail|mail|email|board|thread|bbs|chan)/;
+const LEARN_RE = /(news|wiki|journal|press|times|herald|tribune|gazette|daily|magazine|learn|study|course|school|college|univ|academy|library|book|novel|read|blog|research|science|health|med|clinic|hospital|scholar|doctor|dict|encyclop|edu|history|law|legal|gov)/;
+const CREATE_RE = /(gpt|llm|openai|claude|prompt|design|studio|creative|photo|image|pixel|draw|paint|font|icon|logo|color|canvas|slide|resume|write|writer|copy|note|task|plan|office|crm|team|collab|edit|editor|pdf|svg|render|vector|ai-)/;
+const BUILD_RE = /(dev|code|coder|coding|git|api|sdk|stack|linux|unix|docker|cloud|server|host|hosting|domain|repo|lab|bot|tech|soft|software|app|web|site|cms|plugin|theme|script|npm|docs|manual|guide|cyber|sec|vpn|crypto|node|rust|python|java|php|sql|data)/;
+const SHOP_RE = /(shop|store|buy|cart|mall|market|mart|deal|sale|price|pay|bank|card|credit|loan|invest|trade|wallet|tax|insur|finance|money|travel|trip|hotel|flight|tour|ticket|car|auto|motor|realty|estate|house|home|rent|food|pizza|cafe|restaurant|recipe|cook|fashion|shoe|wear|gift|pet|baby|clinic|pharmacy|delivery|freight|express|cargo|airline)/;
+const PLAY_RE = /(game|gaming|gamer|play|sport|soccer|football|basket|baseball|tennis|golf|racing|race|bet|casino|poker|lotto|slot|fun|joke|meme|comic|manga|puzzle|quiz|trivia|chess|craft|quest|esport|league|score|fifa|nba|nfl|mlb|nhl|bingo|arcade)/;
+
+function classifyDomainActivity(domain: string): number {
+  const curated = CURATED_ACTIVITY_MAP.get(domain);
+  if (curated !== undefined) return curated;
+
+  if (INFRA_RE.test(domain)) return ACTIVITY_CODE_INFRA;
+
+  const dotIdx = domain.lastIndexOf('.');
+  const tld = dotIdx > 0 ? domain.slice(dotIdx + 1) : '';
+  const base = dotIdx > 0 ? domain.slice(0, dotIdx) : domain;
+
+  // High-signal TLD shortcuts
+  if (tld === 'edu' || tld === 'gov' || tld === 'mil' || domain.includes('.edu.') || domain.includes('.gov.') || domain.includes('.ac.')) {
+    return 2; // learn
+  }
+  if (tld === 'ai') return 3; // create
+  if (tld === 'dev') return 4; // build
+  if (tld === 'tv' || tld === 'fm' || tld === 'film' || tld === 'music' || tld === 'tube') return 0; // watch
+  if (tld === 'shop' || tld === 'store' || tld === 'market' || tld === 'bank' || tld === 'travel' || tld === 'hotels') return 5; // shop
+  if (tld === 'game' || tld === 'games' || tld === 'gg' || tld === 'fun' || tld === 'bet' || tld === 'casino') return 6; // play
+  if (tld === 'news' || tld === 'press' || tld === 'blog' || tld === 'wiki' || tld === 'academy' || tld === 'university') return 2; // learn
+  if (tld === 'chat' || tld === 'social' || tld === 'community' || tld === 'forum') return 1; // connect
+
+  if (WATCH_RE.test(base)) return 0;
+  if (CONNECT_RE.test(base)) return 1;
+  if (LEARN_RE.test(base)) return 2;
+  if (CREATE_RE.test(base)) return 3;
+  if (SHOP_RE.test(base)) return 5;
+  if (PLAY_RE.test(base)) return 6;
+  if (BUILD_RE.test(base) || tld === 'io') return 4;
+  return 7; // find (everyday search, portals, utilities)
+}
+
+interface CachedDirectoryEntry {
+  rank: number;
+  domain: string;
+  url: string;
+  tld: string;
+  activity: string;
+}
+
+interface CachedDirectoryShelf {
+  id: string;
+  tld?: string;
+  title: string;
+  description: string;
+  accentColor: string;
+  totalCount: number;
+  items: CachedDirectoryEntry[];
+}
+
 interface DirectoryIndex {
   domains: string[];
+  sortedDomainIndices: Int32Array;
+  activityCodes: Uint8Array;
   totalSites: number;
   topTlds: Array<{ tld: string; count: number }>;
+  shelves: CachedDirectoryShelf[];
+  activityShelves: CachedDirectoryShelf[];
 }
 let cachedDirectory: DirectoryIndex | null = null;
+
+function getActivityIdFromCode(code: number): string {
+  if (code >= 0 && code < ACTIVITY_SHELF_SPECS.length) {
+    return ACTIVITY_SHELF_SPECS[code].id;
+  }
+  return 'infra';
+}
 
 function loadDirectoryIndex(): DirectoryIndex {
   if (cachedDirectory) return cachedDirectory;
@@ -538,25 +869,112 @@ function loadDirectoryIndex(): DirectoryIndex {
     }
   }
 
+  const activityCodes = new Uint8Array(domains.length);
+  const activityCounts = new Int32Array(ACTIVITY_SHELF_SPECS.length);
+  const activityCuratedBuckets: CachedDirectoryEntry[][] = ACTIVITY_SHELF_SPECS.map(() => []);
+  const activityFallbackBuckets: CachedDirectoryEntry[][] = ACTIVITY_SHELF_SPECS.map(() => []);
+
+  const shelfBuckets = new Map<string, CachedDirectoryEntry[]>();
+  const shelfCounts = new Map<string, number>();
+  for (const spec of DOMAIN_SHELF_SPECS) {
+    shelfBuckets.set(spec.tld, []);
+    shelfCounts.set(spec.tld, 0);
+  }
+
+  for (let i = 0; i < domains.length; i++) {
+    const domain = domains[i];
+    const actCode = classifyDomainActivity(domain);
+    activityCodes[i] = actCode;
+
+    if (actCode < ACTIVITY_SHELF_SPECS.length) {
+      activityCounts[actCode]++;
+      const isCurated = CURATED_ACTIVITY_MAP.has(domain);
+      if (isCurated && activityCuratedBuckets[actCode].length < 15) {
+        activityCuratedBuckets[actCode].push(toDirectoryEntry(i + 1, domain, actCode));
+      } else if (!isCurated && activityFallbackBuckets[actCode].length < 15) {
+        activityFallbackBuckets[actCode].push(toDirectoryEntry(i + 1, domain, actCode));
+      }
+    }
+
+    const dotIdx = domain.lastIndexOf('.');
+    if (dotIdx <= 0 || dotIdx >= domain.length - 1) continue;
+    const tld = domain.slice(dotIdx + 1);
+    const bucket = shelfBuckets.get(tld);
+    if (!bucket) continue;
+    shelfCounts.set(tld, (shelfCounts.get(tld) || 0) + 1);
+    if (bucket.length < 15) {
+      bucket.push(toDirectoryEntry(i + 1, domain, actCode));
+    }
+  }
+
+  const sortedDomainIndices = new Int32Array(domains.length);
+  for (let i = 0; i < domains.length; i++) {
+    sortedDomainIndices[i] = i;
+  }
+  sortedDomainIndices.sort((a, b) => {
+    const da = domains[a];
+    const db = domains[b];
+    if (da < db) return -1;
+    if (da > db) return 1;
+    return a - b;
+  });
+
   const topTlds = Array.from(tldCounts.entries())
     .sort((a, b) => b[1] - a[1])
     .slice(0, 12)
     .map(([tld, count]) => ({ tld, count }));
 
+  const shelves: CachedDirectoryShelf[] = DOMAIN_SHELF_SPECS.map((spec) => {
+    const items = (shelfBuckets.get(spec.tld) || []).sort((a, b) =>
+      a.domain < b.domain ? -1 : a.domain > b.domain ? 1 : a.rank - b.rank,
+    );
+    return {
+      id: spec.tld,
+      tld: spec.tld,
+      title: spec.title,
+      description: spec.description,
+      accentColor: spec.accentColor,
+      totalCount: shelfCounts.get(spec.tld) || 0,
+      items,
+    };
+  }).filter((shelf) => shelf.totalCount > 0);
+
+  const activityShelves: CachedDirectoryShelf[] = ACTIVITY_SHELF_SPECS.map((spec, idx) => {
+    const combined = [...activityCuratedBuckets[idx]];
+    for (const fallback of activityFallbackBuckets[idx]) {
+      if (combined.length >= 15) break;
+      combined.push(fallback);
+    }
+    combined.sort((a, b) => (a.domain < b.domain ? -1 : a.domain > b.domain ? 1 : a.rank - b.rank));
+    return {
+      id: spec.id,
+      title: spec.title,
+      description: spec.description,
+      accentColor: spec.accentColor,
+      totalCount: activityCounts[idx],
+      items: combined,
+    };
+  }).filter((shelf) => shelf.totalCount > 0);
+
   cachedDirectory = {
     domains,
+    sortedDomainIndices,
+    activityCodes,
     totalSites: domains.length,
     topTlds,
+    shelves,
+    activityShelves,
   };
   return cachedDirectory;
 }
 
-function toDirectoryEntry(rank: number, domain: string) {
+function toDirectoryEntry(rank: number, domain: string, activityCode?: number): CachedDirectoryEntry {
   return {
     rank,
     domain,
     url: `https://${domain}`,
     tld: domain.includes('.') ? domain.slice(domain.lastIndexOf('.') + 1) : '',
+    activity: activityCode !== undefined ? getActivityIdFromCode(activityCode) : 'find',
   };
 }
 
@@ -566,9 +984,28 @@ app.get('/api/directory/stats', (_req, res) => {
     return res.json({
       totalSites: idx.totalSites,
       topTlds: idx.topTlds,
+      activities: idx.activityShelves.map((s) => ({
+        id: s.id,
+        title: s.title,
+        count: s.totalCount,
+      })),
     });
   } catch (err) {
     return res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load directory stats.' });
+  }
+});
+
+app.get('/api/directory/shelves', (req, res) => {
+  try {
+    const idx = loadDirectoryIndex();
+    const group = req.query.group === 'domain' ? 'domain' : 'intent';
+    return res.json({
+      totalSites: idx.totalSites,
+      group,
+      shelves: group === 'domain' ? idx.shelves : idx.activityShelves,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load directory shelves.' });
   }
 });
 
@@ -583,9 +1020,9 @@ app.get('/api/directory/random', (req, res) => {
       const rankIdx = Math.floor(Math.random() * maxRank);
       if (picked.has(rankIdx)) continue;
       picked.add(rankIdx);
-      items.push(toDirectoryEntry(rankIdx + 1, idx.domains[rankIdx]));
+      items.push(toDirectoryEntry(rankIdx + 1, idx.domains[rankIdx], idx.activityCodes[rankIdx]));
     }
-    items.sort((a, b) => a.rank - b.rank);
+    items.sort((a, b) => (a.domain < b.domain ? -1 : a.domain > b.domain ? 1 : a.rank - b.rank));
     return res.json({ totalSites: idx.totalSites, items });
   } catch (err) {
     return res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to sample directory.' });
@@ -597,6 +1034,9 @@ app.get('/api/directory', (req, res) => {
     const idx = loadDirectoryIndex();
     const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase().slice(0, 100) : '';
     const tld = typeof req.query.tld === 'string' ? req.query.tld.trim().toLowerCase().replace(/^\./, '').slice(0, 24) : '';
+    const activity = typeof req.query.activity === 'string' ? req.query.activity.trim().toLowerCase().slice(0, 24) : '';
+    const targetActivityCode = activity ? ACTIVITY_ID_TO_CODE.get(activity) : undefined;
+    const sortMode = req.query.sort === 'rank' ? 'rank' : 'domain';
     const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 36));
     const page = Math.max(1, Math.floor(Number(req.query.page) || 1));
     const minRank = Math.max(1, Math.floor(Number(req.query.minRank) || 1));
@@ -604,20 +1044,24 @@ app.get('/api/directory', (req, res) => {
 
     const startIdx = minRank - 1;
     const endIdx = maxRank; // exclusive
+    const fullRange = minRank === 1 && maxRank === idx.totalSites;
 
-    // Fast path when no search/TLD filter is active
-    if (!q && !tld) {
+    // Fast path when no search/TLD/activity filter is active
+    if (!q && !tld && targetActivityCode === undefined && (sortMode === 'rank' || fullRange)) {
       const totalMatches = Math.max(0, endIdx - startIdx);
-      const offset = startIdx + (page - 1) * limit;
+      const offset = (sortMode === 'domain' ? 0 : startIdx) + (page - 1) * limit;
       const items = [];
-      for (let i = offset; i < Math.min(endIdx, offset + limit); i++) {
-        items.push(toDirectoryEntry(i + 1, idx.domains[i]));
+      const upper = Math.min(sortMode === 'domain' ? idx.totalSites : endIdx, offset + limit);
+      for (let i = offset; i < upper; i++) {
+        const domainIdx = sortMode === 'domain' ? idx.sortedDomainIndices[i] : i;
+        items.push(toDirectoryEntry(domainIdx + 1, idx.domains[domainIdx], idx.activityCodes[domainIdx]));
       }
       return res.json({
         totalSites: idx.totalSites,
         totalMatches,
         page,
         limit,
+        sort: sortMode,
         items,
       });
     }
@@ -627,14 +1071,30 @@ app.get('/api/directory', (req, res) => {
     let totalMatches = 0;
     const items = [];
 
-    for (let i = startIdx; i < endIdx; i++) {
-      const domain = idx.domains[i];
-      if (tldSuffix && !domain.endsWith(tldSuffix)) continue;
-      if (q && !domain.includes(q)) continue;
-      if (totalMatches >= skip && items.length < limit) {
-        items.push(toDirectoryEntry(i + 1, domain));
+    if (sortMode === 'domain') {
+      for (let i = 0; i < idx.totalSites; i++) {
+        const domainIdx = idx.sortedDomainIndices[i];
+        if (domainIdx < startIdx || domainIdx >= endIdx) continue;
+        if (targetActivityCode !== undefined && idx.activityCodes[domainIdx] !== targetActivityCode) continue;
+        const domain = idx.domains[domainIdx];
+        if (tldSuffix && !domain.endsWith(tldSuffix)) continue;
+        if (q && !domain.includes(q)) continue;
+        if (totalMatches >= skip && items.length < limit) {
+          items.push(toDirectoryEntry(domainIdx + 1, domain, idx.activityCodes[domainIdx]));
+        }
+        totalMatches++;
       }
-      totalMatches++;
+    } else {
+      for (let i = startIdx; i < endIdx; i++) {
+        if (targetActivityCode !== undefined && idx.activityCodes[i] !== targetActivityCode) continue;
+        const domain = idx.domains[i];
+        if (tldSuffix && !domain.endsWith(tldSuffix)) continue;
+        if (q && !domain.includes(q)) continue;
+        if (totalMatches >= skip && items.length < limit) {
+          items.push(toDirectoryEntry(i + 1, domain, idx.activityCodes[i]));
+        }
+        totalMatches++;
+      }
     }
 
     return res.json({
@@ -642,10 +1102,234 @@ app.get('/api/directory', (req, res) => {
       totalMatches,
       page,
       limit,
+      sort: sortMode,
       items,
     });
   } catch (err) {
     return res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to search directory.' });
+  }
+});
+
+// --- API: Webpage Screenshot Proxy (SSRF-safe, cached, rate-limited) ---
+interface CachedScreenshot {
+  buffer: Buffer;
+  contentType: string;
+  cachedAt: number;
+}
+
+const ALLOWED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const SCREENSHOT_CACHE_MAX_ITEMS = 220;
+const SCREENSHOT_CACHE_MAX_BYTES = 30 * 1024 * 1024;
+const SCREENSHOT_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const SCREENSHOT_MIN_BYTES = 1500;
+const SCREENSHOT_MAX_BYTES = 2_000_000;
+const SCREENSHOT_MAX_CONCURRENT = 6;
+
+const screenshotCache = new Map<string, CachedScreenshot>();
+let screenshotCacheBytes = 0;
+const inFlightScreenshots = new Map<string, Promise<CachedScreenshot | null>>();
+
+let activeScreenshotFetches = 0;
+const screenshotQueue: Array<() => void> = [];
+
+function acquireScreenshotSlot(): Promise<void> {
+  if (activeScreenshotFetches < SCREENSHOT_MAX_CONCURRENT) {
+    activeScreenshotFetches++;
+    return Promise.resolve();
+  }
+  if (screenshotQueue.length > 48) {
+    return Promise.reject(new Error('Screenshot queue busy.'));
+  }
+  return new Promise<void>((resolve) => {
+    screenshotQueue.push(() => {
+      activeScreenshotFetches++;
+      resolve();
+    });
+  });
+}
+
+function releaseScreenshotSlot(): void {
+  activeScreenshotFetches = Math.max(0, activeScreenshotFetches - 1);
+  const next = screenshotQueue.shift();
+  if (next) next();
+}
+
+function getCachedScreenshot(key: string): CachedScreenshot | null {
+  const entry = screenshotCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.cachedAt > SCREENSHOT_CACHE_TTL_MS) {
+    screenshotCache.delete(key);
+    screenshotCacheBytes = Math.max(0, screenshotCacheBytes - entry.buffer.byteLength);
+    return null;
+  }
+  // Refresh LRU recency
+  screenshotCache.delete(key);
+  screenshotCache.set(key, entry);
+  return entry;
+}
+
+function setCachedScreenshot(key: string, entry: CachedScreenshot): void {
+  const existing = screenshotCache.get(key);
+  if (existing) {
+    screenshotCache.delete(key);
+    screenshotCacheBytes = Math.max(0, screenshotCacheBytes - existing.buffer.byteLength);
+  }
+  while (
+    screenshotCache.size >= SCREENSHOT_CACHE_MAX_ITEMS ||
+    screenshotCacheBytes + entry.buffer.byteLength > SCREENSHOT_CACHE_MAX_BYTES
+  ) {
+    const oldestKey = screenshotCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldest = screenshotCache.get(oldestKey);
+    screenshotCache.delete(oldestKey);
+    if (oldest) {
+      screenshotCacheBytes = Math.max(0, screenshotCacheBytes - oldest.buffer.byteLength);
+    }
+  }
+  screenshotCache.set(key, entry);
+  screenshotCacheBytes += entry.buffer.byteLength;
+}
+
+async function readImageResponse(
+  response: Response,
+): Promise<CachedScreenshot | null> {
+  if (!response.ok) return null;
+  const rawType = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  if (!ALLOWED_IMAGE_TYPES.has(rawType)) return null;
+
+  const reader = response.body?.getReader();
+  if (!reader) return null;
+
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (total < SCREENSHOT_MAX_BYTES) {
+    const { done, value } = await reader.read();
+    if (done || !value) break;
+    if (total + value.byteLength > SCREENSHOT_MAX_BYTES) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+    total += value.byteLength;
+  }
+  if (total < SCREENSHOT_MIN_BYTES) return null;
+  return {
+    buffer: Buffer.concat(chunks),
+    contentType: rawType,
+    cachedAt: Date.now(),
+  };
+}
+
+async function fetchFromMshots(targetUrl: string): Promise<CachedScreenshot | null> {
+  const upstream = `https://s0.wp.com/mshots/v1/${encodeURIComponent(targetUrl)}?w=960&h=600`;
+  try {
+    const response = await fetch(upstream, {
+      method: 'GET',
+      redirect: 'manual',
+      headers: {
+        'User-Agent': 'LinkSphere/1.0 (+https://linksphere.app)',
+        Accept: 'image/webp,image/jpeg,image/png',
+      },
+      signal: AbortSignal.timeout(4500),
+    });
+    // mShots returns 307 -> /default when a site isn't rendered yet; fall through to thum.io.
+    if (response.status !== 200) return null;
+    return await readImageResponse(response);
+  } catch {
+    return null;
+  }
+}
+
+async function fetchFromThumIo(targetUrl: string): Promise<CachedScreenshot | null> {
+  let upstream = `https://image.thum.io/get/width/960/crop/600/noanimate/${targetUrl}`;
+  for (let hop = 0; hop <= 2; hop++) {
+    try {
+      const response = await fetch(upstream, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          'User-Agent': 'LinkSphere/1.0 (+https://linksphere.app)',
+          Accept: 'image/webp,image/png,image/jpeg',
+        },
+        signal: AbortSignal.timeout(9500),
+      });
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get('location');
+        if (!location) return null;
+        const nextParsed = new URL(location, upstream);
+        const host = nextParsed.hostname.toLowerCase();
+        if (nextParsed.protocol !== 'https:' || (host !== 'thum.io' && !host.endsWith('.thum.io'))) {
+          return null;
+        }
+        upstream = nextParsed.toString();
+        continue;
+      }
+      return await readImageResponse(response);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+async function resolveScreenshot(normalizedUrl: string): Promise<CachedScreenshot | null> {
+  await acquireScreenshotSlot();
+  try {
+    const mshot = await fetchFromMshots(normalizedUrl);
+    if (mshot) return mshot;
+    return await fetchFromThumIo(normalizedUrl);
+  } finally {
+    releaseScreenshotSlot();
+  }
+}
+
+app.get('/api/screenshot', screenshotRateLimit, async (req, res) => {
+  const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+  const bypassCache = req.query.refresh === '1';
+  if (!rawUrl || rawUrl.length > 1000) {
+    return res.status(400).json({ error: 'Valid webpage URL is required.' });
+  }
+
+  let normalizedUrl: string;
+  try {
+    const parsed = await assertPublicHttpUrl(rawUrl);
+    parsed.hash = '';
+    normalizedUrl = parsed.toString();
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid URL.' });
+  }
+
+  if (!bypassCache) {
+    const cached = getCachedScreenshot(normalizedUrl);
+    if (cached) {
+      res.setHeader('Content-Type', cached.contentType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      return res.send(cached.buffer);
+    }
+  }
+
+  try {
+    let pending = bypassCache ? undefined : inFlightScreenshots.get(normalizedUrl);
+    if (!pending) {
+      pending = resolveScreenshot(normalizedUrl).finally(() => {
+        inFlightScreenshots.delete(normalizedUrl);
+      });
+      inFlightScreenshots.set(normalizedUrl, pending);
+    }
+    const result = await pending;
+    if (!result) {
+      res.setHeader('Cache-Control', 'public, max-age=120');
+      return res.status(404).json({ error: 'Screenshot unavailable.' });
+    }
+    setCachedScreenshot(normalizedUrl, result);
+    res.setHeader('Content-Type', result.contentType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    return res.send(result.buffer);
+  } catch {
+    res.setHeader('Cache-Control', 'public, max-age=60');
+    return res.status(503).json({ error: 'Screenshot service busy.' });
   }
 });
 

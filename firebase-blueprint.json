@@ -46,6 +46,127 @@
       },
       "required": ["uid", "theme", "samplesImported", "createdAt", "updatedAt"]
     },
+    "AdminMember": {
+      "title": "AdminMember",
+      "description": "Read-only admin registry document keyed by Firebase Auth UID (managed via console).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "grantedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid"]
+    },
+    "CatalogLink": {
+      "title": "CatalogLink",
+      "description": "Shared curated website link published by Admin. Users can visit and rate published entries.",
+      "type": "object",
+      "properties": {
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "url": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 1200,
+          "pattern": "^https?://"
+        },
+        "domain": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 800
+        },
+        "coverColor": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "coverImageKey": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "topicTags": {
+          "type": "array",
+          "description": "Up to 8 short topic labels."
+        },
+        "isPublished": {
+          "type": "boolean"
+        },
+        "ratingSum": {
+          "type": "integer"
+        },
+        "ratingCount": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["createdBy", "url", "domain", "title", "description", "coverColor", "topicTags", "isPublished", "ratingSum", "ratingCount", "createdAt", "updatedAt"]
+    },
+    "LinkRating": {
+      "title": "LinkRating",
+      "description": "A user's 1-to-5 star rating and optional short review on a published CatalogLink (no PII).",
+      "type": "object",
+      "properties": {
+        "linkId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userDisplayName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "rating": {
+          "type": "integer"
+        },
+        "review": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["linkId", "userId", "rating", "createdAt", "updatedAt"]
+    },
     "LinkItem": {
       "title": "LinkItem",
       "description": "A saved or recent website link inside a user's LinkSphere library.",
@@ -243,6 +364,18 @@
     }
   },
   "firestore": {
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminMember" },
+      "description": "Admin role registry (client write-denied, read-only self-check)."
+    },
+    "/catalogLinks/{linkId}": {
+      "schema": { "$ref": "#/entities/CatalogLink" },
+      "description": "Shared link catalog published exclusively by Admin; all users can visit and rate."
+    },
+    "/catalogLinks/{linkId}/ratings/{userId}": {
+      "schema": { "$ref": "#/entities/LinkRating" },
+      "description": "Per-user 1-to-5 star ratings synchronized atomically with parent CatalogLink totals."
+    },
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "Private user profile and LinkSphere preferences (PII isolated to owner)."

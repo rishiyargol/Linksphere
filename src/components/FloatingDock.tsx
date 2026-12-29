@@ -1,4 +1,4 @@
-import { ArrowUpRight, Compass, FolderKanban, Home, MessageSquare, Search } from 'lucide-react';
+import { ArrowUpRight, Compass, FolderKanban, Home, MessageSquare, Search, Star } from 'lucide-react';
 import type { LinkItem, NavTab } from '../types/linksphere';
 import { hexToRgba } from '../lib/colors';
 
@@ -12,6 +12,7 @@ interface FloatingDockProps {
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Home }> = [
   { id: 'home', label: 'Home', icon: Home },
+  { id: 'user', label: 'Rate', icon: Star },
   { id: 'discover', label: 'Discover', icon: Compass },
   { id: 'collections', label: 'Collections', icon: FolderKanban },
   { id: 'search', label: 'Search', icon: Search },
@@ -72,7 +73,7 @@ export function FloatingDock({
       {/* Floating Bottom Navigation Bar */}
       <nav
         aria-label="Primary navigation"
-        className="pointer-events-auto w-full max-w-md glass-floating rounded-3xl p-1.5 grid grid-cols-4 gap-1"
+        className="pointer-events-auto w-full max-w-lg glass-floating rounded-3xl p-1.5 grid grid-cols-5 gap-1"
       >
         {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
           const isActive = activeTab === id;

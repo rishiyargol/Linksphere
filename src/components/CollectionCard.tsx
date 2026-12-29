@@ -34,7 +34,7 @@ export function CollectionCard({
         />
         <div className="absolute inset-x-5 bottom-4">
           <p className="text-xs font-mono tabular-nums text-white/80 mb-1">
-            {linkCount} {linkCount === 1 ? 'link' : 'links'}
+            {linkCount.toLocaleString()} {linkCount === 1 ? 'link' : 'links'}
             {collection.isSuggested ? ' · Suggested' : ''}
           </p>
           <h3 className="font-display text-xl sm:text-2xl font-semibold text-white tracking-tight leading-tight">

@@ -1,4 +1,4 @@
-const DOMAIN_PALETTE = [
+export const DOMAIN_PALETTE = [
   '#0284C7', // electric cobalt
   '#0EA5E9', // sky blue
   '#2563EB', // royal blue

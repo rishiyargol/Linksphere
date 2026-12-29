@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
-  Bookmark,
   ChevronLeft,
   ChevronRight,
-  Cloud,
   ExternalLink,
   FolderPlus,
   Loader2,
@@ -13,6 +11,8 @@ import {
   Moon,
   Plus,
   Search,
+  Shield,
+  Star,
   Sun,
   Trash2,
   X,
@@ -27,16 +27,24 @@ import {
   fetchChatMessages,
   fetchChatThreads,
   fetchUserLibrary,
-  importSampleLibrary,
   saveChatMessageToCloud,
   saveCollectionToCloud,
   saveLinkToCloud,
   updateLinkInCloud,
   updateUserPreferences,
 } from './lib/firestoreStore';
-import { getDomainCoverColor, hexToRgba, isSafeHttpUrl, normalizeDomain } from './lib/colors';
-import { DISCOVER_TOPICS, SAMPLE_COLLECTIONS, SAMPLE_LINKS } from './lib/seedData';
+import {
+  catalogLinkToLinkItem,
+  checkUserIsAdmin,
+  fetchAllCatalogLinksForAdmin,
+  fetchMyLinkRating,
+  subscribePublishedCatalogLinks,
+  submitLinkRating,
+} from './lib/catalogStore';
+import { getDomainCoverColor, normalizeDomain } from './lib/colors';
+import { DISCOVER_TOPICS } from './lib/seedData';
 import type {
+  CatalogLink,
   ChatMessage,
   ChatPersona,
   ChatThread,
@@ -57,6 +65,8 @@ import { LinkCollectorPanel } from './components/LinkCollectorPanel';
 import { LinkDetailModal } from './components/LinkDetailModal';
 import { AiChatDrawer } from './components/AiChatDrawer';
 import { TopMillionBrowser } from './components/TopMillionBrowser';
+import { UserCatalogPage } from './components/UserCatalogPage';
+import { AdminPage } from './components/AdminPage';
 import { Toast } from './components/Toast';
 
 const CUSTOM_COVERS_KEY = 'linksphere-custom-covers';
@@ -69,12 +79,17 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('home');
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
-  const [samplesImported, setSamplesImported] = useState(false);
-  const [isSyncing, setIsSyncing] = useState(false);
-  const [isImportingSamples, setIsImportingSamples] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(false);
 
-  const [links, setLinks] = useState<LinkItem[]>(SAMPLE_LINKS);
-  const [collections, setCollections] = useState<CollectionItem[]>(SAMPLE_COLLECTIONS);
+  // Shared Admin-published catalog & per-user ratings
+  const [publishedCatalog, setPublishedCatalog] = useState<CatalogLink[]>([]);
+  const [catalogLoading, setCatalogLoading] = useState(true);
+  const [adminCatalog, setAdminCatalog] = useState<CatalogLink[]>([]);
+  const [adminCatalogLoading, setAdminCatalogLoading] = useState(false);
+  const [myRatings, setMyRatings] = useState<Record<string, number>>({});
+
+  const [links, setLinks] = useState<LinkItem[]>([]);
+  const [collections, setCollections] = useState<CollectionItem[]>([]);
   const [customCovers, setCustomCovers] = useState<Record<string, string>>(() => {
     try {
       const raw = localStorage.getItem(CUSTOM_COVERS_KEY);
@@ -86,9 +101,9 @@ export default function App() {
 
   const [lastOpenedLinkId, setLastOpenedLinkId] = useState<string | null>(() => {
     try {
-      return localStorage.getItem(LAST_OPENED_LOCAL_KEY) || SAMPLE_LINKS[0].id;
+      return localStorage.getItem(LAST_OPENED_LOCAL_KEY) || null;
     } catch {
-      return SAMPLE_LINKS[0].id;
+      return null;
     }
   });
   const [selectedLink, setSelectedLink] = useState<LinkItem | null>(null);
@@ -108,7 +123,6 @@ export default function App() {
 
   // 1M Web Index state
   const [topDirectoryCount, setTopDirectoryCount] = useState<number>(1_000_000);
-  const [topPreviewEntries, setTopPreviewEntries] = useState<DirectoryEntry[]>([]);
   const [searchIndexMatches, setSearchIndexMatches] = useState<DirectoryEntry[]>([]);
   const [searchIndexTotal, setSearchIndexTotal] = useState(0);
   const [searchIndexLoading, setSearchIndexLoading] = useState(false);
@@ -136,9 +150,9 @@ export default function App() {
   const toastTimerRef = useRef<number | null>(null);
 
   // Carousel scroll refs
+  const publishedRowRef = useRef<HTMLDivElement | null>(null);
   const recentRowRef = useRef<HTMLDivElement | null>(null);
   const collectionRowRef = useRef<HTMLDivElement | null>(null);
-  const topRowRef = useRef<HTMLDivElement | null>(null);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -146,15 +160,14 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2600);
   }, []);
 
-  // Test Firestore connection and load top preview slice from the 1M index on startup
+  // Test Firestore connection and load total count from the 1M index on startup
   useEffect(() => {
     void testConnection();
-    fetch('/api/directory?page=1&limit=24')
+    fetch('/api/directory/stats')
       .then((res) => res.json())
-      .then((data: DirectoryResponse) => {
-        if (Array.isArray(data.items)) {
-          setTopPreviewEntries(data.items);
-          setTopDirectoryCount(data.totalSites || 1_000_000);
+      .then((data: { totalSites?: number }) => {
+        if (typeof data.totalSites === 'number') {
+          setTopDirectoryCount(data.totalSites);
         }
       })
       .catch(() => {});
@@ -173,7 +186,7 @@ export default function App() {
     const timer = window.setTimeout(async () => {
       setSearchIndexLoading(true);
       try {
-        const res = await fetch(`/api/directory?q=${encodeURIComponent(q)}&limit=18&page=1`);
+        const res = await fetch(`/api/directory?q=${encodeURIComponent(q)}&limit=18&page=1&sort=domain`);
         const data = (await res.json()) as DirectoryResponse;
         if (!cancelled && res.ok && Array.isArray(data.items)) {
           setSearchIndexMatches(data.items);
@@ -205,22 +218,90 @@ export default function App() {
     }
   }, [theme]);
 
-  // Subscribe to Firebase Auth
+  // Subscribe to Firebase Auth & verify Admin role
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
       setUser(currentUser);
       setAuthReady(true);
+      if (!currentUser) {
+        setIsAdmin(false);
+        setAdminCatalog([]);
+        setMyRatings({});
+        return;
+      }
+      void checkUserIsAdmin(currentUser).then((adminStatus) => {
+        setIsAdmin(adminStatus);
+      });
     });
     return unsubscribe;
   }, []);
+
+  // Live subscription to Admin-published shared links (readable by all users)
+  useEffect(() => {
+    const unsubscribe = subscribePublishedCatalogLinks(
+      (items) => {
+        setPublishedCatalog(items);
+        setCatalogLoading(false);
+      },
+      () => {
+        setCatalogLoading(false);
+      },
+    );
+    return unsubscribe;
+  }, []);
+
+  // Load current user's personal ratings for published links
+  useEffect(() => {
+    if (!user || publishedCatalog.length === 0) {
+      if (!user) setMyRatings({});
+      return;
+    }
+    let cancelled = false;
+    const sample = publishedCatalog.slice(0, 30);
+    Promise.all(
+      sample.map((item) =>
+        fetchMyLinkRating(item.id, user.uid)
+          .then((r) => (r ? [item.id, r.rating] as const : null))
+          .catch(() => null),
+      ),
+    ).then((pairs) => {
+      if (cancelled) return;
+      const map: Record<string, number> = {};
+      for (const pair of pairs) {
+        if (pair) map[pair[0]] = pair[1];
+      }
+      setMyRatings((prev) => ({ ...prev, ...map }));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.uid, publishedCatalog]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const refreshAdminCatalog = useCallback(async () => {
+    if (!isAdmin) return;
+    setAdminCatalogLoading(true);
+    try {
+      const items = await fetchAllCatalogLinksForAdmin();
+      setAdminCatalog(items);
+    } catch {
+      showToast('Could not load admin catalog');
+    } finally {
+      setAdminCatalogLoading(false);
+    }
+  }, [isAdmin, showToast]);
+
+  useEffect(() => {
+    if (isAdmin) {
+      void refreshAdminCatalog();
+    }
+  }, [isAdmin, refreshAdminCatalog]);
 
   // Load user cloud library when signed in
   useEffect(() => {
     if (!authReady) return;
     if (!user) {
-      setLinks(SAMPLE_LINKS);
-      setCollections(SAMPLE_COLLECTIONS);
-      setSamplesImported(false);
+      setLinks([]);
+      setCollections([]);
       setActiveThreadId(null);
       return;
     }
@@ -228,7 +309,6 @@ export default function App() {
     let cancelled = false;
     async function loadCloud() {
       if (!user) return;
-      setIsSyncing(true);
       try {
         const profile = await ensureUserProfile(
           user.uid,
@@ -241,7 +321,6 @@ export default function App() {
         );
         if (cancelled) return;
         setTheme(profile.theme);
-        setSamplesImported(profile.samplesImported);
         if (profile.lastOpenedLinkId) {
           setLastOpenedLinkId(profile.lastOpenedLinkId);
         }
@@ -252,14 +331,8 @@ export default function App() {
         ]);
         if (cancelled) return;
 
-        if (library.links.length > 0 || library.collections.length > 0 || profile.samplesImported) {
-          setLinks(library.links);
-          setCollections(library.collections);
-        } else {
-          // Keep curated sample browsing visible until user saves or imports samples
-          setLinks(SAMPLE_LINKS);
-          setCollections(SAMPLE_COLLECTIONS);
-        }
+        setLinks(library.links.filter((l) => !l.isSample));
+        setCollections(library.collections.filter((c) => !c.isSample));
 
         if (threads.length > 0) {
           setActiveThreadId(threads[0].id);
@@ -271,8 +344,6 @@ export default function App() {
       } catch (err) {
         console.error('Failed to sync cloud library:', err);
         showToast('Could not load cloud library');
-      } finally {
-        if (!cancelled) setIsSyncing(false);
       }
     }
 
@@ -292,21 +363,31 @@ export default function App() {
     [links],
   );
 
+  const sortedLinksByDomain = useMemo(
+    () => [...links].sort((a, b) => a.domain.localeCompare(b.domain) || a.title.localeCompare(b.title)),
+    [links],
+  );
+
+  const sortedPublishedByDomain = useMemo(
+    () => [...publishedCatalog].sort((a, b) => a.domain.localeCompare(b.domain) || a.title.localeCompare(b.title)),
+    [publishedCatalog],
+  );
+
   const filteredDiscoverLinks = useMemo(() => {
-    if (discoverTopic === 'All') return links;
+    if (discoverTopic === 'All') return sortedLinksByDomain;
     const q = discoverTopic.toLowerCase();
-    return links.filter(
+    return sortedLinksByDomain.filter(
       (l) =>
         l.topicTags.some((t) => t.toLowerCase().includes(q)) ||
         l.title.toLowerCase().includes(q) ||
         l.description.toLowerCase().includes(q),
     );
-  }, [links, discoverTopic]);
+  }, [sortedLinksByDomain, discoverTopic]);
 
   const searchResults = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return links;
-    return links.filter(
+    if (!q) return sortedLinksByDomain;
+    return sortedLinksByDomain.filter(
       (l) =>
         l.title.toLowerCase().includes(q) ||
         l.domain.toLowerCase().includes(q) ||
@@ -314,7 +395,7 @@ export default function App() {
         l.description.toLowerCase().includes(q) ||
         l.topicTags.some((t) => t.toLowerCase().includes(q)),
     );
-  }, [links, searchQuery]);
+  }, [sortedLinksByDomain, searchQuery]);
 
   async function handleToggleTheme() {
     const next: ThemeMode = theme === 'dark' ? 'light' : 'dark';
@@ -349,20 +430,54 @@ export default function App() {
     }
   }
 
-  async function handleImportSamples() {
-    if (!user || isImportingSamples) return;
-    setIsImportingSamples(true);
+  async function handleQuickRateCatalogLink(item: CatalogLink, score: number) {
+    if (!user) {
+      showToast('Sign in with Google to rate links');
+      await handleSignIn();
+      return;
+    }
     try {
-      await importSampleLibrary(user.uid);
-      const library = await fetchUserLibrary(user.uid);
-      setLinks(library.links);
-      setCollections(library.collections);
-      setSamplesImported(true);
-      showToast('Starter library synced to your account');
-    } catch {
-      showToast('Could not import starter library');
-    } finally {
-      setIsImportingSamples(false);
+      const updated = await submitLinkRating(item.id, user, score);
+      setMyRatings((prev) => ({ ...prev, [item.id]: score }));
+      setPublishedCatalog((prev) =>
+        prev.map((c) => (c.id === item.id ? { ...c, ratingSum: updated.ratingSum, ratingCount: updated.ratingCount } : c)),
+      );
+      if (isAdmin) {
+        setAdminCatalog((prev) =>
+          prev.map((c) => (c.id === item.id ? { ...c, ratingSum: updated.ratingSum, ratingCount: updated.ratingCount } : c)),
+        );
+      }
+      if (selectedLink?.id === item.id) {
+        setSelectedLink((prev) =>
+          prev ? { ...prev, ratingSum: updated.ratingSum, ratingCount: updated.ratingCount } : null,
+        );
+      }
+      showToast(`Rated ${item.title} ${score}/5`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not save rating');
+    }
+  }
+
+  function handleCatalogRatingChanged(linkId: string, ratingSum: number, ratingCount: number, myScore: number | null) {
+    setMyRatings((prev) => {
+      const next = { ...prev };
+      if (myScore === null) {
+        delete next[linkId];
+      } else {
+        next[linkId] = myScore;
+      }
+      return next;
+    });
+    setPublishedCatalog((prev) =>
+      prev.map((c) => (c.id === linkId ? { ...c, ratingSum, ratingCount } : c)),
+    );
+    if (isAdmin) {
+      setAdminCatalog((prev) =>
+        prev.map((c) => (c.id === linkId ? { ...c, ratingSum, ratingCount } : c)),
+      );
+    }
+    if (selectedLink?.id === linkId) {
+      setSelectedLink((prev) => (prev ? { ...prev, ratingSum, ratingCount } : null));
     }
   }
 
@@ -374,13 +489,14 @@ export default function App() {
     } catch {
       // ignore
     }
-    if (user && !link.isSample) {
+    if (user && !link.isSample && !link.isCatalogLink && links.some((l) => l.id === link.id)) {
       void updateLinkInCloud(user.uid, link.id, { touchOpened: true }).catch(() => {});
       void updateUserPreferences(user.uid, { lastOpenedLinkId: link.id }).catch(() => {});
     }
   }
 
   async function handleToggleSave(link: LinkItem) {
+    const existsInUserLibrary = links.some((l) => l.id === link.id);
     const nextSaved = !link.isSaved;
     const updated: LinkItem = {
       ...link,
@@ -400,7 +516,7 @@ export default function App() {
 
     if (user) {
       try {
-        if (link.isSample) {
+        if (link.isSample || link.isCatalogLink || !existsInUserLibrary) {
           await saveLinkToCloud(user.uid, updated);
         } else {
           await updateLinkInCloud(user.uid, link.id, { isSaved: nextSaved });
@@ -797,13 +913,23 @@ export default function App() {
     return counts;
   }, [links]);
 
+  function formatDirectoryTitle(domain: string): string {
+    const base = domain.replace(/^www\./i, '').split('.')[0] || domain;
+    if (base.length <= 3) return base.toUpperCase();
+    return base
+      .split(/[-_]+/)
+      .filter(Boolean)
+      .map((part) => part[0].toUpperCase() + part.slice(1))
+      .join(' ');
+  }
+
   function handleSaveDirectoryEntry(entry: DirectoryEntry) {
     void handleSaveCollectedLink({
       url: entry.url,
       domain: entry.domain,
-      title: entry.domain,
-      description: `Ranked #${entry.rank.toLocaleString()} in your 1M websites index.`,
-      topicTags: ['Top 1M', entry.tld ? `.${entry.tld}` : 'Web'],
+      title: formatDirectoryTitle(entry.domain),
+      description: `Global rank #${entry.rank.toLocaleString()} website indexed from your directory. Tap to preview, summarize, or save.`,
+      topicTags: [`#${entry.rank.toLocaleString()}`, entry.tld ? `.${entry.tld}` : 'Web', 'Top 1M'],
     });
   }
 
@@ -818,8 +944,8 @@ export default function App() {
       id: sanitizeId(`idx_${entry.rank}_${entry.domain}`),
       url: entry.url,
       domain: entry.domain,
-      title: entry.domain,
-      description: `Ranked #${entry.rank.toLocaleString()} in your uploaded 1,000,000 websites index.`,
+      title: formatDirectoryTitle(entry.domain),
+      description: `Global rank #${entry.rank.toLocaleString()} website indexed from your directory. Tap to preview, summarize, or save.`,
       coverColor: getDomainCoverColor(entry.domain),
       topicTags: ['Top 1M', `#${entry.rank.toLocaleString()}`, entry.tld ? `.${entry.tld}` : 'Web'],
       collectionIds: [],
@@ -849,27 +975,53 @@ export default function App() {
             LinkSphere
           </button>
 
-          <div className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-400">
-            {(['home', 'discover', 'collections', 'search'] as NavTab[]).map((tab) => (
+          <div className="hidden md:flex items-center gap-5 text-sm font-medium text-slate-600 dark:text-slate-400">
+            {([
+              { id: 'home', label: 'Home' },
+              { id: 'user', label: 'User Page' },
+              { id: 'discover', label: 'Discover' },
+              { id: 'collections', label: 'Collections' },
+              { id: 'search', label: 'Search' },
+              { id: 'admin', label: 'Admin' },
+            ] as Array<{ id: NavTab; label: string }>).map(({ id, label }) => (
               <button
-                key={tab}
+                key={id}
                 type="button"
                 onClick={() => {
-                  setActiveTab(tab);
+                  setActiveTab(id);
                   setSelectedCollection(null);
                 }}
-                className={`capitalize transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  activeTab === tab
+                className={`inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  activeTab === id
                     ? 'text-sky-600 dark:text-sky-400'
                     : 'hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
-                {tab}
+                {id === 'admin' && <Shield className="w-3.5 h-3.5" />}
+                {id === 'user' && <Star className="w-3.5 h-3.5" />}
+                {label}
               </button>
             ))}
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('admin');
+                setSelectedCollection(null);
+              }}
+              aria-label="Open Admin page"
+              className={`md:hidden min-h-[40px] px-3 rounded-xl border inline-flex items-center gap-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                activeTab === 'admin'
+                  ? 'border-sky-400/60 bg-sky-500/15 text-sky-600 dark:text-sky-300'
+                  : 'border-slate-200/90 dark:border-slate-800/90 text-slate-700 dark:text-slate-300'
+              }`}
+            >
+              <Shield className="w-3.5 h-3.5" />
+              Admin
+            </button>
+
             <button
               type="button"
               onClick={() => void handleToggleTheme()}
@@ -907,25 +1059,6 @@ export default function App() {
 
       {/* Main Content Canvas */}
       <main className="max-w-7xl mx-auto px-4 sm:px-8 pt-8 sm:pt-12 pb-44 space-y-12">
-        {/* Cloud Sync Import Banner for fresh signed-in accounts */}
-        {user && !samplesImported && !isSyncing && links.some((l) => l.isSample) && (
-          <div className="glass-panel rounded-2xl px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-center gap-3 text-sm text-slate-700 dark:text-slate-300">
-              <Cloud className="w-4 h-4 text-sky-500 shrink-0" />
-              <span>You are browsing curated sample links. Save this starter library to your cloud account?</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => void handleImportSamples()}
-              disabled={isImportingSamples}
-              className="min-h-[40px] px-4 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {isImportingSamples && <Loader2 className="w-4 h-4 animate-spin" />}
-              Sync starter library
-            </button>
-          </div>
-        )}
-
         {/* HOME VIEW */}
         {activeTab === 'home' && (
           <div className="space-y-12 animate-fade-in">
@@ -939,147 +1072,114 @@ export default function App() {
                 </p>
               </div>
 
-              <LinkCollectorPanel
-                onSaveLink={(p) => void handleSaveCollectedLink(p)}
-                onSaveGroupAsCollection={(g, s) => void handleSaveGroupAsCollection(g, s)}
-                onOpenPreview={handlePreviewCollectedLink}
-                savedUrls={savedUrls}
-              />
-            </section>
-
-            {/* Horizontally Scrolling Row: Recent Links */}
-            <section className="space-y-4">
-              <div className="flex items-end justify-between gap-4">
-                <div>
-                  <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
-                    Recent links
-                  </h2>
-                  <p className="text-sm text-slate-600 dark:text-slate-400 mt-0.5 tabular-nums">
-                    {links.length} websites with individual cover palettes
+              {isAdmin ? (
+                <LinkCollectorPanel
+                  onSaveLink={(p) => void handleSaveCollectedLink(p)}
+                  onSaveGroupAsCollection={(g, s) => void handleSaveGroupAsCollection(g, s)}
+                  onOpenPreview={handlePreviewCollectedLink}
+                  savedUrls={savedUrls}
+                />
+              ) : (
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('user')}
+                    className="min-h-[46px] px-6 rounded-2xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-sm inline-flex items-center gap-2 transition-colors cursor-pointer"
+                  >
+                    <Star className="w-4 h-4 fill-current" />
+                    Visit & rate links
+                  </button>
+                  <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+                    Only the admin can add new links. You can explore, visit, and rate every published site.
                   </p>
                 </div>
-                <div className="hidden sm:flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => scrollCarousel(recentRowRef, 'left')}
-                    aria-label="Scroll recent links left"
-                    className="min-h-[40px] min-w-[40px] rounded-xl glass-panel flex items-center justify-center hover:border-sky-400/50 transition-colors cursor-pointer"
-                  >
-                    <ChevronLeft className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => scrollCarousel(recentRowRef, 'right')}
-                    aria-label="Scroll recent links right"
-                    className="min-h-[40px] min-w-[40px] rounded-xl glass-panel flex items-center justify-center hover:border-sky-400/50 transition-colors cursor-pointer"
-                  >
-                    <ChevronRight className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-
-              <div
-                ref={recentRowRef}
-                className="flex gap-5 overflow-x-auto no-scrollbar snap-x snap-mandatory pb-2 -mx-4 px-4 sm:mx-0 sm:px-0"
-              >
-                {links.map((link) => (
-                  <LinkCard
-                    key={link.id}
-                    link={link}
-                    customCoverUrl={customCovers[link.id]}
-                    onSelect={recordOpenedLink}
-                    onToggleSave={(l) => void handleToggleSave(l)}
-                    layout="carousel"
-                  />
-                ))}
-              </div>
+              )}
             </section>
 
-            {/* Horizontally Scrolling Row: Suggested Collections */}
-            <section className="space-y-4">
-              <div className="flex items-end justify-between gap-4">
-                <div>
-                  <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
-                    Suggested collections
-                  </h2>
-                  <p className="text-sm text-slate-600 dark:text-slate-400 mt-0.5 tabular-nums">
-                    {collections.length} curated shelves ready to explore
-                  </p>
-                </div>
-                <div className="hidden sm:flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => scrollCarousel(collectionRowRef, 'left')}
-                    aria-label="Scroll collections left"
-                    className="min-h-[40px] min-w-[40px] rounded-xl glass-panel flex items-center justify-center hover:border-sky-400/50 transition-colors cursor-pointer"
-                  >
-                    <ChevronLeft className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => scrollCarousel(collectionRowRef, 'right')}
-                    aria-label="Scroll collections right"
-                    className="min-h-[40px] min-w-[40px] rounded-xl glass-panel flex items-center justify-center hover:border-sky-400/50 transition-colors cursor-pointer"
-                  >
-                    <ChevronRight className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-
-              <div
-                ref={collectionRowRef}
-                className="flex gap-5 overflow-x-auto no-scrollbar snap-x snap-mandatory pb-2 -mx-4 px-4 sm:mx-0 sm:px-0"
-              >
-                {collections.map((col) => (
-                  <CollectionCard
-                    key={col.id}
-                    collection={col}
-                    linkCount={collectionLinkCounts[col.id] || 0}
-                    onSelect={(c) => {
-                      setSelectedCollection(c);
-                      setActiveTab('collections');
-                    }}
-                    layout="carousel"
-                  />
-                ))}
-              </div>
-            </section>
-            {/* Horizontally Scrolling Row: Top 1M Websites Index */}
-            {topPreviewEntries.length > 0 && (
+            {/* Shared Admin-Published Links Row (sorted by domain, sample-style carousel) */}
+            {sortedPublishedByDomain.length > 0 && (
               <section className="space-y-4">
                 <div className="flex items-end justify-between gap-4">
                   <div>
                     <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
-                      Top websites
+                      Published for you
                     </h2>
                     <p className="text-sm text-slate-600 dark:text-slate-400 mt-0.5 tabular-nums">
-                      {topDirectoryCount.toLocaleString()} sites indexed from your CSV
+                      {sortedPublishedByDomain.length} links sorted by domain (A–Z) · tap to visit or rate
                     </p>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-3">
                     <button
                       type="button"
-                      onClick={() => {
-                        setDiscoverSection('directory');
-                        setActiveTab('discover');
-                      }}
-                      className="min-h-[40px] px-4 rounded-xl glass-panel text-xs sm:text-sm font-medium text-sky-700 dark:text-sky-300 hover:border-sky-400/60 transition-colors whitespace-nowrap cursor-pointer"
+                      onClick={() => setActiveTab('user')}
+                      className="text-xs sm:text-sm font-medium text-sky-600 dark:text-sky-400 hover:underline cursor-pointer whitespace-nowrap"
                     >
-                      Explore all {topDirectoryCount.toLocaleString()}
+                      Open User Page
                     </button>
+                    <div className="hidden sm:flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => scrollCarousel(publishedRowRef, 'left')}
+                        aria-label="Scroll published links left"
+                        className="min-h-[40px] min-w-[40px] rounded-xl glass-panel flex items-center justify-center hover:border-sky-400/50 transition-colors cursor-pointer"
+                      >
+                        <ChevronLeft className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => scrollCarousel(publishedRowRef, 'right')}
+                        aria-label="Scroll published links right"
+                        className="min-h-[40px] min-w-[40px] rounded-xl glass-panel flex items-center justify-center hover:border-sky-400/50 transition-colors cursor-pointer"
+                      >
+                        <ChevronRight className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <div
+                  ref={publishedRowRef}
+                  className="flex gap-5 overflow-x-auto no-scrollbar snap-x snap-mandatory pb-2 -mx-4 px-4 sm:mx-0 sm:px-0"
+                >
+                  {sortedPublishedByDomain.slice(0, 15).map((item) => (
+                    <LinkCard
+                      key={item.id}
+                      link={catalogLinkToLinkItem(item, savedUrls.has(item.url))}
+                      customCoverUrl={customCovers[item.id]}
+                      onSelect={recordOpenedLink}
+                      onToggleSave={(l) => void handleToggleSave(l)}
+                      layout="carousel"
+                    />
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {/* Personal Saved Links Row (only when user has saved links, sorted by domain) */}
+            {sortedLinksByDomain.length > 0 && (
+              <section className="space-y-4">
+                <div className="flex items-end justify-between gap-4">
+                  <div>
+                    <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
+                      Your saved links
+                    </h2>
+                    <p className="text-sm text-slate-600 dark:text-slate-400 mt-0.5 tabular-nums">
+                      {sortedLinksByDomain.length} websites sorted by domain (A–Z)
+                    </p>
+                  </div>
+                  <div className="hidden sm:flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => scrollCarousel(topRowRef, 'left')}
-                      aria-label="Scroll top websites left"
-                      className="hidden sm:flex min-h-[40px] min-w-[40px] rounded-xl glass-panel items-center justify-center hover:border-sky-400/50 transition-colors cursor-pointer"
+                      onClick={() => scrollCarousel(recentRowRef, 'left')}
+                      aria-label="Scroll saved links left"
+                      className="min-h-[40px] min-w-[40px] rounded-xl glass-panel flex items-center justify-center hover:border-sky-400/50 transition-colors cursor-pointer"
                     >
                       <ChevronLeft className="w-4 h-4" />
                     </button>
                     <button
                       type="button"
-                      onClick={() => scrollCarousel(topRowRef, 'right')}
-                      aria-label="Scroll top websites right"
-                      className="hidden sm:flex min-h-[40px] min-w-[40px] rounded-xl glass-panel items-center justify-center hover:border-sky-400/50 transition-colors cursor-pointer"
+                      onClick={() => scrollCarousel(recentRowRef, 'right')}
+                      aria-label="Scroll saved links right"
+                      className="min-h-[40px] min-w-[40px] rounded-xl glass-panel flex items-center justify-center hover:border-sky-400/50 transition-colors cursor-pointer"
                     >
                       <ChevronRight className="w-4 h-4" />
                     </button>
@@ -1087,78 +1187,126 @@ export default function App() {
                 </div>
 
                 <div
-                  ref={topRowRef}
-                  className="flex gap-4 overflow-x-auto no-scrollbar snap-x snap-mandatory pb-2 -mx-4 px-4 sm:mx-0 sm:px-0"
+                  ref={recentRowRef}
+                  className="flex gap-5 overflow-x-auto no-scrollbar snap-x snap-mandatory pb-2 -mx-4 px-4 sm:mx-0 sm:px-0"
                 >
-                  {topPreviewEntries.map((entry) => {
-                    const color = getDomainCoverColor(entry.domain);
-                    const isSaved = savedUrls.has(entry.url);
-                    return (
-                      <div
-                        key={`top-${entry.rank}-${entry.domain}`}
-                        className="w-[240px] sm:w-[260px] shrink-0 snap-start glass-panel rounded-3xl p-4 flex flex-col justify-between gap-4 hover:border-sky-400/50 transition-all"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => handlePreviewDirectoryEntry(entry)}
-                          className="text-left space-y-3 cursor-pointer"
-                        >
-                          <div className="flex items-center justify-between">
-                            <span
-                              className="w-11 h-11 rounded-2xl flex items-center justify-center font-display font-bold text-sm text-white"
-                              style={{
-                                background: `linear-gradient(135deg, ${color}, #0B1221)`,
-                                boxShadow: `0 8px 20px -8px ${hexToRgba(color, 0.75)}`,
-                              }}
-                            >
-                              {entry.domain.slice(0, 2).toUpperCase()}
-                            </span>
-                            <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
-                              #{entry.rank.toLocaleString()}
-                            </span>
-                          </div>
-                          <div>
-                            <p className="font-display text-lg font-semibold text-slate-900 dark:text-white truncate">
-                              {entry.domain}
-                            </p>
-                            <p className="text-xs font-mono text-slate-500 dark:text-slate-400 mt-0.5">
-                              {entry.tld ? `.${entry.tld}` : 'domain'} · Global index
-                            </p>
-                          </div>
-                        </button>
-
-                        <div className="flex items-center justify-between pt-2 border-t border-slate-200/70 dark:border-slate-800/70">
-                          <button
-                            type="button"
-                            onClick={() => handleSaveDirectoryEntry(entry)}
-                            className={`text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer ${
-                              isSaved
-                                ? 'text-sky-600 dark:text-sky-300'
-                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                            }`}
-                          >
-                            <Bookmark className={`w-3.5 h-3.5 ${isSaved ? 'fill-current' : ''}`} />
-                            {isSaved ? 'Saved' : 'Save'}
-                          </button>
-                          {isSafeHttpUrl(entry.url) && (
-                            <a
-                              href={entry.url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              aria-label={`Open ${entry.domain}`}
-                              className="text-slate-500 hover:text-sky-500 transition-colors"
-                            >
-                              <ExternalLink className="w-3.5 h-3.5" />
-                            </a>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
+                  {sortedLinksByDomain.map((link) => (
+                    <LinkCard
+                      key={link.id}
+                      link={link}
+                      customCoverUrl={customCovers[link.id]}
+                      onSelect={recordOpenedLink}
+                      onToggleSave={(l) => void handleToggleSave(l)}
+                      layout="carousel"
+                    />
+                  ))}
                 </div>
               </section>
             )}
+
+            {/* Personal Collections Row (only when collections exist) */}
+            {collections.length > 0 && (
+              <section className="space-y-4">
+                <div className="flex items-end justify-between gap-4">
+                  <div>
+                    <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
+                      Your collections
+                    </h2>
+                    <p className="text-sm text-slate-600 dark:text-slate-400 mt-0.5 tabular-nums">
+                      {collections.length} shelves ready to explore
+                    </p>
+                  </div>
+                  <div className="hidden sm:flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => scrollCarousel(collectionRowRef, 'left')}
+                      aria-label="Scroll collections left"
+                      className="min-h-[40px] min-w-[40px] rounded-xl glass-panel flex items-center justify-center hover:border-sky-400/50 transition-colors cursor-pointer"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => scrollCarousel(collectionRowRef, 'right')}
+                      aria-label="Scroll collections right"
+                      className="min-h-[40px] min-w-[40px] rounded-xl glass-panel flex items-center justify-center hover:border-sky-400/50 transition-colors cursor-pointer"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  ref={collectionRowRef}
+                  className="flex gap-5 overflow-x-auto no-scrollbar snap-x snap-mandatory pb-2 -mx-4 px-4 sm:mx-0 sm:px-0"
+                >
+                  {collections.map((col) => (
+                    <CollectionCard
+                      key={col.id}
+                      collection={col}
+                      linkCount={collectionLinkCounts[col.id] || 0}
+                      onSelect={(c) => {
+                        setSelectedCollection(c);
+                        setActiveTab('collections');
+                      }}
+                      layout="carousel"
+                    />
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {/* Full Interactive 1,000,000 Websites Index on Home (sorted by domain) */}
+            <section className="space-y-5 pt-2">
+              <div>
+                <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
+                  All {topDirectoryCount.toLocaleString()} links
+                </h2>
+                <p className="text-sm text-slate-600 dark:text-slate-400 mt-0.5">
+                  Organized by what you do on each site — Watch &amp; Listen, Chat &amp; Connect, Learn &amp; Research, Use AI &amp; Create, Code &amp; Build, Shop &amp; Book, Play Games, and Search Daily — with quick switching to domain shelves or the full 1M grid.
+                </p>
+              </div>
+              <TopMillionBrowser
+                savedUrls={savedUrls}
+                customCovers={customCovers}
+                onSaveEntry={handleSaveDirectoryEntry}
+                onPreviewEntry={handlePreviewDirectoryEntry}
+              />
+            </section>
           </div>
+        )}
+
+        {/* USER PAGE VIEW (Visit & Rate Published Links Only) */}
+        {activeTab === 'user' && (
+          <UserCatalogPage
+            catalogLinks={publishedCatalog}
+            myRatings={myRatings}
+            customCovers={customCovers}
+            isLoading={catalogLoading}
+            isSignedIn={Boolean(user)}
+            isAdmin={isAdmin}
+            onSelectLink={recordOpenedLink}
+            onQuickRate={(item, score) => void handleQuickRateCatalogLink(item, score)}
+            onRequestSignIn={() => void handleSignIn()}
+            onOpenAdminPage={() => setActiveTab('admin')}
+          />
+        )}
+
+        {/* ADMIN PAGE VIEW (Admin-Only Link Management) */}
+        {activeTab === 'admin' && (
+          <AdminPage
+            userUid={user?.uid ?? null}
+            userEmail={user?.email ?? null}
+            isAdmin={isAdmin}
+            authReady={authReady}
+            catalogLinks={adminCatalog}
+            isLoading={adminCatalogLoading}
+            onRefresh={refreshAdminCatalog}
+            onSelectPreview={recordOpenedLink}
+            onRequestSignIn={() => void handleSignIn()}
+            onOpenUserPage={() => setActiveTab('user')}
+            onNotify={showToast}
+          />
         )}
 
         {/* DISCOVER VIEW */}
@@ -1202,6 +1350,7 @@ export default function App() {
             {discoverSection === 'directory' ? (
               <TopMillionBrowser
                 savedUrls={savedUrls}
+                customCovers={customCovers}
                 onSaveEntry={handleSaveDirectoryEntry}
                 onPreviewEntry={handlePreviewDirectoryEntry}
               />
@@ -1583,48 +1732,32 @@ export default function App() {
                         Searching {topDirectoryCount.toLocaleString()} websites…
                       </div>
                     ) : searchIndexMatches.length > 0 ? (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
                         {searchIndexMatches.map((entry) => {
-                          const color = getDomainCoverColor(entry.domain);
-                          const isSaved = savedUrls.has(entry.url);
+                          const now = new Date().toISOString();
+                          const cardId = sanitizeId(`idx_${entry.rank}_${entry.domain}`);
+                          const cardItem: LinkItem = {
+                            id: cardId,
+                            url: entry.url,
+                            domain: entry.domain,
+                            title: formatDirectoryTitle(entry.domain),
+                            description: `Global rank #${entry.rank.toLocaleString()} website indexed from your directory. Tap to preview, summarize, or save.`,
+                            coverColor: getDomainCoverColor(entry.domain),
+                            topicTags: [`#${entry.rank.toLocaleString()}`, entry.tld ? `.${entry.tld}` : 'Web', 'Top 1M'],
+                            collectionIds: [],
+                            isSaved: savedUrls.has(entry.url),
+                            createdAt: now,
+                            updatedAt: now,
+                          };
                           return (
-                            <div
+                            <LinkCard
                               key={`srch-${entry.rank}-${entry.domain}`}
-                              className="glass-panel rounded-2xl p-3.5 flex items-center gap-3 hover:border-sky-400/50 transition-colors"
-                            >
-                              <button
-                                type="button"
-                                onClick={() => handlePreviewDirectoryEntry(entry)}
-                                className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
-                              >
-                                <span
-                                  className="w-10 h-10 rounded-xl shrink-0 flex items-center justify-center font-display font-bold text-xs text-white"
-                                  style={{ background: `linear-gradient(135deg, ${color}, #0B1221)` }}
-                                >
-                                  {entry.domain.slice(0, 2).toUpperCase()}
-                                </span>
-                                <div className="min-w-0">
-                                  <p className="font-display font-semibold text-sm text-slate-900 dark:text-white truncate">
-                                    {entry.domain}
-                                  </p>
-                                  <p className="text-xs font-mono tabular-nums text-slate-500 truncate">
-                                    #{entry.rank.toLocaleString()}
-                                  </p>
-                                </div>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleSaveDirectoryEntry(entry)}
-                                aria-label={isSaved ? `Saved ${entry.domain}` : `Save ${entry.domain}`}
-                                className={`min-h-[36px] min-w-[36px] rounded-xl flex items-center justify-center cursor-pointer ${
-                                  isSaved
-                                    ? 'bg-sky-500/20 text-sky-600 dark:text-sky-300'
-                                    : 'text-slate-500 hover:bg-slate-200/60 dark:hover:bg-slate-800/60'
-                                }`}
-                              >
-                                <Bookmark className={`w-4 h-4 ${isSaved ? 'fill-current' : ''}`} />
-                              </button>
-                            </div>
+                              link={cardItem}
+                              customCoverUrl={customCovers[cardId]}
+                              onSelect={() => handlePreviewDirectoryEntry(entry)}
+                              onToggleSave={() => handleSaveDirectoryEntry(entry)}
+                              layout="grid"
+                            />
                           );
                         })}
                       </div>
@@ -1662,6 +1795,9 @@ export default function App() {
           link={selectedLink}
           collections={collections}
           customCoverUrl={customCovers[selectedLink.id]}
+          currentUser={user}
+          onRequestSignIn={() => void handleSignIn()}
+          onCatalogRatingChanged={handleCatalogRatingChanged}
           onClose={() => setSelectedLink(null)}
           onToggleSave={(l) => void handleToggleSave(l)}
           onToggleCollection={(l, cid) => void handleToggleCollection(l, cid)}
@@ -1672,7 +1808,11 @@ export default function App() {
             if (preferredMode) setAiMode(preferredMode);
             setAiDrawerOpen(true);
           }}
-          onDeleteLink={(l) => void handleDeleteLink(l)}
+          onDeleteLink={
+            selectedLink.isCatalogLink
+              ? undefined
+              : (l) => void handleDeleteLink(l)
+          }
           onShareFeedback={showToast}
         />
       )}

@@ -1,4 +1,4 @@
-export type NavTab = 'home' | 'discover' | 'collections' | 'search';
+export type NavTab = 'home' | 'user' | 'discover' | 'collections' | 'search' | 'admin';
 export type ThemeMode = 'dark' | 'light';
 export type ChatPersona = 'curator' | 'analyst' | 'summarizer';
 export type GeminiMode = 'fast' | 'search' | 'thinking';
@@ -20,6 +20,38 @@ export interface LinkItem {
   createdAt: string;
   updatedAt: string;
   isSample?: boolean;
+  isCatalogLink?: boolean;
+  isPublished?: boolean;
+  ratingSum?: number;
+  ratingCount?: number;
+}
+
+export interface CatalogLink {
+  id: string;
+  createdBy: string;
+  url: string;
+  domain: string;
+  title: string;
+  description: string;
+  coverColor: string;
+  coverImageKey?: string;
+  topicTags: string[];
+  isPublished: boolean;
+  ratingSum: number;
+  ratingCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LinkRating {
+  id: string;
+  linkId: string;
+  userId: string;
+  userDisplayName?: string;
+  rating: number;
+  review?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface CollectionItem {
@@ -78,6 +110,7 @@ export interface DirectoryEntry {
   domain: string;
   url: string;
   tld: string;
+  activity?: string;
 }
 
 export interface DirectoryResponse {
@@ -91,5 +124,21 @@ export interface DirectoryResponse {
 export interface DirectoryStats {
   totalSites: number;
   topTlds: Array<{ tld: string; count: number }>;
+  activities?: Array<{ id: string; title: string; count: number }>;
 }
 
+export interface DirectoryShelf {
+  id: string;
+  tld?: string;
+  title: string;
+  description: string;
+  accentColor: string;
+  totalCount: number;
+  items: DirectoryEntry[];
+}
+
+export interface DirectoryShelvesResponse {
+  totalSites: number;
+  group: 'intent' | 'domain';
+  shelves: DirectoryShelf[];
+}

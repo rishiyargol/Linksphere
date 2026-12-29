@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Bookmark,
   Brain,
@@ -9,15 +9,25 @@ import {
   Loader2,
   MessageSquare,
   Palette,
+  RefreshCw,
   Share2,
   Trash2,
   X,
   Zap,
 } from 'lucide-react';
-import type { Citation, CollectionItem, GeminiMode, LinkItem } from '../types/linksphere';
+import type { User } from 'firebase/auth';
+import type { Citation, CollectionItem, GeminiMode, LinkItem, LinkRating } from '../types/linksphere';
+import {
+  fetchLinkRatings,
+  fetchMyLinkRating,
+  getAverageRating,
+  removeLinkRating,
+  submitLinkRating,
+} from '../lib/catalogStore';
 import { isSafeHttpUrl } from '../lib/colors';
 import { CoverVisual } from './CoverVisual';
 import { CoverStudio } from './CoverStudio';
+import { StarRating } from './StarRating';
 
 type DetailTab = 'overview' | 'fast' | 'thinking' | 'search' | 'cover';
 
@@ -25,6 +35,9 @@ interface LinkDetailModalProps {
   link: LinkItem;
   collections: CollectionItem[];
   customCoverUrl?: string;
+  currentUser?: User | null;
+  onRequestSignIn?: () => void;
+  onCatalogRatingChanged?: (linkId: string, ratingSum: number, ratingCount: number, myScore: number | null) => void;
   onClose: () => void;
   onToggleSave: (link: LinkItem) => void;
   onToggleCollection: (link: LinkItem, collectionId: string) => void;
@@ -39,6 +52,9 @@ export function LinkDetailModal({
   link,
   collections,
   customCoverUrl,
+  currentUser,
+  onRequestSignIn,
+  onCatalogRatingChanged,
   onClose,
   onToggleSave,
   onToggleCollection,
@@ -50,6 +66,109 @@ export function LinkDetailModal({
 }: LinkDetailModalProps) {
   const [activeTab, setActiveTab] = useState<DetailTab>('overview');
   const [showCollections, setShowCollections] = useState(false);
+  const [screenshotNonce, setScreenshotNonce] = useState(0);
+  const [previewShotStatus, setPreviewShotStatus] = useState<'loading' | 'loaded' | 'error'>('loading');
+
+  // Community ratings state (active for shared catalog links)
+  const [reviews, setReviews] = useState<LinkRating[]>([]);
+  const [reviewsLoading, setReviewsLoading] = useState(false);
+  const [myScore, setMyScore] = useState<number>(0);
+  const [myReviewDraft, setMyReviewDraft] = useState<string>('');
+  const [hasExistingRating, setHasExistingRating] = useState(false);
+  const [isSavingRating, setIsSavingRating] = useState(false);
+  const [ratingError, setRatingError] = useState('');
+  const [liveSum, setLiveSum] = useState<number>(link.ratingSum ?? 0);
+  const [liveCount, setLiveCount] = useState<number>(link.ratingCount ?? 0);
+
+  useEffect(() => {
+    setScreenshotNonce(0);
+    setPreviewShotStatus('loading');
+    setLiveSum(link.ratingSum ?? 0);
+    setLiveCount(link.ratingCount ?? 0);
+  }, [link.url, link.ratingSum, link.ratingCount]);
+
+  useEffect(() => {
+    if (!link.isCatalogLink) return;
+    let cancelled = false;
+    async function loadRatings() {
+      setReviewsLoading(true);
+      setRatingError('');
+      try {
+        const [all, mine] = await Promise.all([
+          fetchLinkRatings(link.id),
+          currentUser ? fetchMyLinkRating(link.id, currentUser.uid) : Promise.resolve(null),
+        ]);
+        if (cancelled) return;
+        setReviews(all);
+        if (mine) {
+          setMyScore(mine.rating);
+          setMyReviewDraft(mine.review || '');
+          setHasExistingRating(true);
+        } else {
+          setMyScore(0);
+          setMyReviewDraft('');
+          setHasExistingRating(false);
+        }
+      } catch {
+        if (!cancelled) setRatingError('Could not load community reviews right now.');
+      } finally {
+        if (!cancelled) setReviewsLoading(false);
+      }
+    }
+    void loadRatings();
+    return () => {
+      cancelled = true;
+    };
+  }, [link.id, link.isCatalogLink, currentUser?.uid]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  async function handleSaveRating() {
+    if (!currentUser) {
+      onRequestSignIn?.();
+      return;
+    }
+    if (myScore < 1 || myScore > 5) {
+      setRatingError('Select between 1 and 5 stars first.');
+      return;
+    }
+    setIsSavingRating(true);
+    setRatingError('');
+    try {
+      const updated = await submitLinkRating(link.id, currentUser, myScore, myReviewDraft);
+      setLiveSum(updated.ratingSum);
+      setLiveCount(updated.ratingCount);
+      setHasExistingRating(true);
+      onCatalogRatingChanged?.(link.id, updated.ratingSum, updated.ratingCount, myScore);
+      const refreshed = await fetchLinkRatings(link.id);
+      setReviews(refreshed);
+      onShareFeedback(hasExistingRating ? 'Rating updated' : 'Thanks for rating!');
+    } catch (err) {
+      setRatingError(err instanceof Error ? err.message : 'Could not submit rating.');
+    } finally {
+      setIsSavingRating(false);
+    }
+  }
+
+  async function handleDeleteMyRating() {
+    if (!currentUser || !hasExistingRating) return;
+    setIsSavingRating(true);
+    setRatingError('');
+    try {
+      const updated = await removeLinkRating(link.id, currentUser.uid);
+      setLiveSum(updated.ratingSum);
+      setLiveCount(updated.ratingCount);
+      setMyScore(0);
+      setMyReviewDraft('');
+      setHasExistingRating(false);
+      onCatalogRatingChanged?.(link.id, updated.ratingSum, updated.ratingCount, null);
+      const refreshed = await fetchLinkRatings(link.id);
+      setReviews(refreshed);
+      onShareFeedback('Rating removed');
+    } catch {
+      setRatingError('Could not remove your rating.');
+    } finally {
+      setIsSavingRating(false);
+    }
+  }
 
   const [fastLoading, setFastLoading] = useState(false);
   const [fastResult, setFastResult] = useState<{
@@ -166,6 +285,9 @@ export function LinkDetailModal({
           color={link.coverColor}
           imageKey={link.coverImageKey}
           customDataUrl={customCoverUrl}
+          url={link.url}
+          screenshotNonce={screenshotNonce}
+          eager
           title={link.title}
           domain={link.domain}
           className="w-full h-full"
@@ -334,27 +456,205 @@ export function LinkDetailModal({
           )}
 
           {activeTab === 'overview' && (
-            <div className="glass-panel rounded-3xl p-6 sm:p-8 space-y-5">
-              <div className="space-y-2">
-                <h2 className="font-display text-xl font-semibold tracking-tight">About this link</h2>
-                <p className="text-base text-slate-700 dark:text-slate-300 leading-relaxed max-w-3xl">
-                  {link.description || `Collected from ${link.domain}. Run Quick summary or Deep analysis to pull key ideas and topic tags.`}
-                </p>
-              </div>
-              <div className="pt-4 border-t border-slate-200/80 dark:border-slate-800/80 space-y-2">
-                <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Address</p>
-                <p className="font-mono text-xs sm:text-sm text-sky-700 dark:text-sky-300 break-all">
-                  {link.url}
-                </p>
-              </div>
-              {link.sourcePageUrl && (
-                <div className="pt-2 space-y-1">
-                  <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Collected from</p>
-                  <p className="font-mono text-xs text-slate-600 dark:text-slate-400 break-all">
-                    {link.sourcePageUrl}
-                  </p>
+            <div className="space-y-6">
+              {isSafeHttpUrl(link.url) && (
+                <div className="glass-panel rounded-3xl overflow-hidden">
+                  <div className="px-4 py-2.5 border-b border-slate-200/80 dark:border-slate-800/80 flex items-center gap-3 bg-white/40 dark:bg-slate-950/40">
+                    <div aria-hidden="true" className="flex items-center gap-1.5 shrink-0">
+                      <span className="w-2.5 h-2.5 rounded-full bg-rose-400/75" />
+                      <span className="w-2.5 h-2.5 rounded-full bg-amber-400/75" />
+                      <span className="w-2.5 h-2.5 rounded-full bg-emerald-400/75" />
+                    </div>
+                    <div className="flex-1 min-w-0 px-3 py-1 rounded-lg bg-slate-200/60 dark:bg-slate-900/70 font-mono text-[11px] sm:text-xs text-slate-600 dark:text-slate-300 truncate">
+                      {link.url}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPreviewShotStatus('loading');
+                        setScreenshotNonce((n) => n + 1);
+                      }}
+                      aria-label="Refresh webpage screenshot"
+                      className="min-h-[34px] min-w-[34px] rounded-lg hover:bg-slate-200/70 dark:hover:bg-slate-800/70 text-slate-600 dark:text-slate-300 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${previewShotStatus === 'loading' ? 'animate-spin text-sky-500' : ''}`} />
+                    </button>
+                  </div>
+
+                  <div className="relative aspect-[16/10] w-full bg-slate-900 overflow-hidden">
+                    {previewShotStatus === 'loading' && (
+                      <div className="absolute inset-0 flex items-center justify-center gap-2 text-xs text-slate-300 bg-slate-950/60 z-10">
+                        <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+                        Capturing live screenshot of {link.domain}…
+                      </div>
+                    )}
+                    {previewShotStatus === 'error' ? (
+                      <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 p-6 text-center bg-gradient-to-br from-slate-900 to-slate-950">
+                        <Globe className="w-8 h-8 text-sky-400/70" />
+                        <p className="text-sm text-slate-300">
+                          Could not capture a live screenshot for {link.domain}.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPreviewShotStatus('loading');
+                            setScreenshotNonce((n) => n + 1);
+                          }}
+                          className="min-h-[38px] px-4 rounded-xl border border-slate-700 text-xs font-medium text-slate-200 hover:border-sky-400/60 cursor-pointer"
+                        >
+                          Try again
+                        </button>
+                      </div>
+                    ) : (
+                      <img
+                        src={`/api/screenshot?url=${encodeURIComponent(link.url)}${screenshotNonce ? `&refresh=1&v=${screenshotNonce}` : ''}`}
+                        alt={`Screenshot of ${link.title} (${link.domain})`}
+                        onLoad={() => setPreviewShotStatus('loaded')}
+                        onError={() => setPreviewShotStatus('error')}
+                        className={`w-full h-full object-cover object-top transition-opacity duration-500 ${
+                          previewShotStatus === 'loaded' ? 'opacity-100' : 'opacity-0'
+                        }`}
+                      />
+                    )}
+                  </div>
                 </div>
               )}
+
+              {link.isCatalogLink && (
+                <div className="glass-panel rounded-3xl p-6 sm:p-8 space-y-6">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <h2 className="font-display text-xl font-semibold tracking-tight">Ratings & reviews</h2>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        Rate this destination from 1 to 5 stars and share a quick note.
+                      </p>
+                    </div>
+                    <StarRating value={getAverageRating(liveSum, liveCount)} count={liveCount} size="lg" />
+                  </div>
+
+                  {ratingError && (
+                    <div className="rounded-xl px-4 py-2.5 bg-rose-500/10 border border-rose-500/30 text-xs text-rose-700 dark:text-rose-300">
+                      {ratingError}
+                    </div>
+                  )}
+
+                  {currentUser ? (
+                    <div className="p-4 sm:p-5 rounded-2xl bg-slate-200/45 dark:bg-slate-900/60 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <span className="text-sm font-medium text-slate-800 dark:text-slate-200">
+                          {hasExistingRating ? 'Update your rating' : 'Your rating'}
+                        </span>
+                        <StarRating
+                          value={myScore}
+                          interactive
+                          size="lg"
+                          showSummary={false}
+                          onRate={(score) => setMyScore(score)}
+                          disabled={isSavingRating}
+                        />
+                      </div>
+
+                      <textarea
+                        value={myReviewDraft}
+                        onChange={(e) => setMyReviewDraft(e.target.value)}
+                        rows={2}
+                        maxLength={400}
+                        placeholder="Optional review (what did you find useful or notable?)"
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-white/80 dark:bg-slate-950/60 border border-slate-300/80 dark:border-slate-700/80 text-sm focus:outline-none focus:border-sky-400 resize-none"
+                      />
+
+                      <div className="flex items-center justify-between gap-2">
+                        {hasExistingRating ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteMyRating()}
+                            disabled={isSavingRating}
+                            className="text-xs font-medium text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+                          >
+                            Remove rating
+                          </button>
+                        ) : (
+                          <span />
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleSaveRating()}
+                          disabled={isSavingRating || myScore < 1}
+                          className="min-h-[40px] px-5 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-semibold text-xs sm:text-sm inline-flex items-center gap-2 cursor-pointer"
+                        >
+                          {isSavingRating && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                          {hasExistingRating ? 'Update rating' : 'Submit rating'}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="p-4 rounded-2xl bg-slate-200/45 dark:bg-slate-900/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <p className="text-sm text-slate-600 dark:text-slate-400">
+                        Sign in with Google to submit your star rating and review.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => onRequestSignIn?.()}
+                        className="min-h-[40px] px-4 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs sm:text-sm whitespace-nowrap cursor-pointer"
+                      >
+                        Sign in to rate
+                      </button>
+                    </div>
+                  )}
+
+                  {reviewsLoading ? (
+                    <div className="py-4 flex items-center gap-2 text-xs text-slate-500">
+                      <Loader2 className="w-4 h-4 animate-spin text-sky-500" />
+                      Loading reviews…
+                    </div>
+                  ) : reviews.length > 0 ? (
+                    <div className="space-y-3 pt-2 border-t border-slate-200/70 dark:border-slate-800/70">
+                      {reviews.map((rev) => (
+                        <div key={rev.id} className="rounded-2xl p-4 bg-white/40 dark:bg-slate-950/35 space-y-1.5">
+                          <div className="flex items-center justify-between gap-3">
+                            <span className="text-xs sm:text-sm font-medium text-slate-900 dark:text-slate-100">
+                              {rev.userDisplayName || 'Member'}
+                            </span>
+                            <StarRating value={rev.rating} size="sm" showSummary={false} />
+                          </div>
+                          {rev.review && (
+                            <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                              {rev.review}
+                            </p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      No ratings yet. Be the first to rate this website!
+                    </p>
+                  )}
+                </div>
+              )}
+
+              <div className="glass-panel rounded-3xl p-6 sm:p-8 space-y-5">
+                <div className="space-y-2">
+                  <h2 className="font-display text-xl font-semibold tracking-tight">About this link</h2>
+                  <p className="text-base text-slate-700 dark:text-slate-300 leading-relaxed max-w-3xl">
+                    {link.description || `Collected from ${link.domain}. Run Quick summary or Deep analysis to pull key ideas and topic tags.`}
+                  </p>
+                </div>
+                <div className="pt-4 border-t border-slate-200/80 dark:border-slate-800/80 space-y-2">
+                  <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Address</p>
+                  <p className="font-mono text-xs sm:text-sm text-sky-700 dark:text-sky-300 break-all">
+                    {link.url}
+                  </p>
+                </div>
+                {link.sourcePageUrl && (
+                  <div className="pt-2 space-y-1">
+                    <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Collected from</p>
+                    <p className="font-mono text-xs text-slate-600 dark:text-slate-400 break-all">
+                      {link.sourcePageUrl}
+                    </p>
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
